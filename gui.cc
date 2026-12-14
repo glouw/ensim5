@@ -1134,15 +1134,15 @@ public:
         }
         if(IsKeyPressed(KEY_PERIOD))
         {
-            engine->set_throttle(0.0f);
             engine->set_injection_off();
+            engine->set_throttle(0.0f);
             engine->disengage_clutch();
             engine->increment_gear();
         }
         if(IsKeyReleased(KEY_PERIOD))
         {
-            engine->set_throttle(throttle_ratio);
             engine->set_injection_on();
+            engine->set_throttle(throttle_ratio);
             engine->engage_clutch();
         }
         if(IsKeyPressed(KEY_COMMA))
@@ -1269,7 +1269,7 @@ void set(window& window, widgets& widgets, parts& parts, ensim::engine* engine)
 
 int main()
 {
-    std::unique_ptr<ensim::engine> engine = ensim::new_engine(ensim::type::i8_2400cc);
+    std::unique_ptr<ensim::engine> engine = ensim::new_engine(ensim::type::i3_1500cc);
     gui::window window;
     gui::widgets widgets;
     gui::audio audio;
