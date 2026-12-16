@@ -36,6 +36,8 @@ Ensure raylib is installed (`pacman -S raylib`) and a C++20 compliant compiler l
 
 `SPACE`: Brake
 
+`LEFT,RIGHT`: Engine select
+
 ### ATTRIBUTION
 
 Ange Yaghi for the inspiration.

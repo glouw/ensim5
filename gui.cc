@@ -8,19 +8,21 @@
 #include <atomic>
 #include <mutex>
 #include <numeric>
+#include <optional>
 #include <sstream>
 #include <vector>
 
 #include <raylib.h>
 #include <raymath.h>
+#include <rlgl.h>
 
-namespace gui {
+namespace gui_n {
 
 constexpr int g_fps = 60;
 constexpr int g_panic_fps = g_fps / 10;
 constexpr float g_margin_p = 8.0f;
-constexpr size_t g_xres_p = 1600;
-constexpr size_t g_yres_p = 900;
+constexpr size_t g_xres_p = 1920;
+constexpr size_t g_yres_p = 1080;
 constexpr float g_xmid_p = g_xres_p / 2.0f;
 constexpr size_t g_mesh_slices = 10;
 constexpr float g_font_size = 1.0f;
@@ -28,12 +30,10 @@ constexpr Color g_plot_signal_colors[] = { RED, BLUE, GREEN, PURPLE, BROWN, YELL
 constexpr float g_grid_step_size = 0.125f;
 constexpr float g_rot90_r = 90.0f * DEG2RAD;
 
-class widget
+struct widget_s
 {
-protected:
     Rectangle rectangle = {};
 
-public:
     void place(const float x_p, const float y_p, const float w_p, const float h_p)
     {
         rectangle.x = x_p;
@@ -43,16 +43,16 @@ public:
     }
 
     virtual void draw() const = 0;
-    virtual ~widget() = default;
+    virtual ~widget_s() = default;
 };
 
 template<typename T>
-using sample = std::function<T()>;
+using sample_u = std::function<T()>;
 
 template<typename T>
-using signal = std::function<const T&(size_t)>;
+using signal_u = std::function<const T&(size_t)>;
 
-class tachometer: public widget
+struct tachometer_s: widget_s
 {
     static constexpr float start_r = 3.0f * std::numbers::pi_v<float> / 4.0f;
     static constexpr float sweep_r = 3.0f * std::numbers::pi_v<float> / 2.0f;
@@ -63,12 +63,11 @@ class tachometer: public widget
     static constexpr float tick_line_width_p = 2.0f;
     static constexpr float needle_thickness = 3.0f;
     static constexpr float gauge_thickness = 5.0f;
-    sample<float> value = {};
-    sample<float> max = {};
+    sample_u<float> value = {};
+    sample_u<float> max = {};
     size_t ticks = 0;
 
-public:
-    tachometer(const sample<float> value, const sample<float> max, const size_t ticks)
+    tachometer_s(const sample_u<float> value, const sample_u<float> max, const size_t ticks)
         : value(value)
         , max(max)
         , ticks(ticks)
@@ -112,7 +111,7 @@ public:
             DrawText(
                 text.c_str(),
                 tick_text.x - width_p / 2.0f,
-                tick_text.y - 5.0f, // TODO: Get font height somehow
+                tick_text.y - 5.0f,
                 g_font_size,
                 WHITE
             );
@@ -125,18 +124,30 @@ public:
     }
 };
 
+struct range_s
+{
+    double xmin = std::numeric_limits<double>::max();
+    double xmax = std::numeric_limits<double>::lowest();
+    double ymin = std::numeric_limits<double>::max();
+    double ymax = std::numeric_limits<double>::lowest();
+
+    bool valid() const
+    {
+        return xmin <= xmax and ymin <= ymax;
+    }
+};
+
 template<typename T>
-class plot: public widget
+struct plot_s: widget_s
 {
     std::string title = {};
-    signal<T> x = {};
-    signal<T> y = {};
+    signal_u<T> x = {};
+    signal_u<T> y = {};
     size_t samples = {};
     size_t signals = {};
     bool clip_check = false;
 
-public:
-    plot(const std::string& title, const signal<T> x, const signal<T> y, const size_t samples, const size_t signals, const bool clip_check)
+    plot_s(const std::string& title, const signal_u<T> x, const signal_u<T> y, const size_t samples, const size_t signals, const bool clip_check)
         : title(title)
         , x(x)
         , y(y)
@@ -146,22 +157,9 @@ public:
         {
         }
 
-    struct range
+    range_s get_range() const
     {
-        double xmin = std::numeric_limits<double>::max();
-        double xmax = std::numeric_limits<double>::lowest();
-        double ymin = std::numeric_limits<double>::max();
-        double ymax = std::numeric_limits<double>::lowest();
-
-        bool valid() const
-        {
-            return xmin <= xmax and ymin <= ymax;
-        }
-    };
-
-    range get_range() const
-    {
-        range range = {};
+        range_s range = {};
         for(size_t signal = 0; signal < signals; signal++)
         {
             const T& sx = x(signal);
@@ -181,7 +179,7 @@ public:
 
     void draw() const override
     {
-        const range range = get_range();
+        const range_s range = get_range();
         if(range.valid())
         {
             const double xrange = range.xmax - range.xmin;
@@ -199,7 +197,7 @@ public:
                 points.resize(width);
                 for (size_t at = 0; at < width; at++)
                 {
-                    const size_t i = at * (size - 1) / (width - 1);
+                    const size_t i = width > 1 ? at * (size - 1) / (width - 1) : 0;
                     const double nx_p = xrange > 0.0 ? (sx[i] - range.xmin) / xrange : 0.5;
                     const double ny_p = yrange > 0.0 ? (sy[i] - range.ymin) / yrange : 0.5;
                     const double w_p = -2.0 * g_margin_p + rectangle.width;
@@ -226,13 +224,13 @@ public:
 };
 
 template <typename T>
-concept Growable = requires(T self, const size_t i)
+concept growable_cn = requires(T self, const size_t i)
 {
     self.clear();
     self.push_back(i);
 };
 
-template<Growable T>
+template<growable_cn T>
 const T& lingen(const size_t size)
 {
     static T linear;
@@ -245,9 +243,9 @@ const T& lingen(const size_t size)
 }
 
 template<typename T>
-std::unique_ptr<plot<T>> make_plot(
+std::unique_ptr<plot_s<T>> make_plot(
     const std::string& title,
-    const signal<T> y,
+    const signal_u<T> y,
     const size_t samples,
     const size_t signals,
     const bool clip_check)
@@ -255,31 +253,30 @@ std::unique_ptr<plot<T>> make_plot(
     const auto x = [y](const size_t signal)-> auto& {
         return lingen<T>(y(signal).size());
     };
-    return std::make_unique<plot<T>>(title, x, y, samples, signals, clip_check);
+    return std::make_unique<plot_s<T>>(title, x, y, samples, signals, clip_check);
 }
 
 template<typename T>
-std::unique_ptr<plot<T>> make_plot(
+std::unique_ptr<plot_s<T>> make_plot(
     const std::string& title,
-    const signal<T> x,
-    const signal<T> y,
+    const signal_u<T> x,
+    const signal_u<T> y,
     const size_t samples,
     const size_t signals,
     const bool clip_check)
 {
-    return std::make_unique<plot<T>>(title, x, y, samples, signals, clip_check);
+    return std::make_unique<plot_s<T>>(title, x, y, samples, signals, clip_check);
 }
 
-class widgets
+struct widgets_s
 {
     static constexpr float hud_gauge_width_p = 192.0f;
     static constexpr float sidebar_width_p = g_xres_p / 3;
     static constexpr size_t signal_samples = sidebar_width_p;
     static constexpr size_t tachometer_ticks = 10;
-    std::vector<std::unique_ptr<widget>> self = {};
-    ensim::engine* engine = {};
+    std::vector<std::unique_ptr<widget_s>> self = {};
+    ensim_n::engine_s* engine = {};
 
-public:
     auto begin()
     {
         return self.begin();
@@ -300,7 +297,7 @@ public:
         return self.end();
     }
 
-    void set(ensim::engine* engine)
+    void set(ensim_n::engine_s* engine)
     {
         this->engine = engine;
         regen();
@@ -308,7 +305,7 @@ public:
 
     void regen_hud()
     {
-        std::unique_ptr<widget> engine_angular_velocity = std::make_unique<tachometer>(
+        std::unique_ptr<widget_s> engine_angular_velocity = std::make_unique<tachometer_s>(
             [this]()-> auto {
                 return engine->get_engine_angular_velocity_r_per_s();
             },
@@ -317,7 +314,7 @@ public:
             },
             tachometer_ticks
         );
-        std::unique_ptr<widget> load_angular_velocity = std::make_unique<tachometer>(
+        std::unique_ptr<widget_s> load_angular_velocity = std::make_unique<tachometer_s>(
             [this]()-> auto {
                 return engine->get_load_angular_velocity_r_per_s();
             },
@@ -326,7 +323,7 @@ public:
             },
             tachometer_ticks
         );
-        std::unique_ptr<widget> gear = std::make_unique<tachometer>(
+        std::unique_ptr<widget_s> gear = std::make_unique<tachometer_s>(
             [this]()-> auto {
                 return engine->get_gear();
             },
@@ -363,7 +360,7 @@ public:
 
     void regen_right_sidebar()
     {
-        std::vector<std::unique_ptr<widget>> right;
+        std::vector<std::unique_ptr<widget_s>> right;
         const size_t size = engine->get_signal_count();
         for(size_t i = 0; i < size; i++)
         {
@@ -392,7 +389,7 @@ public:
 
     void regen_left_sidebar()
     {
-        std::vector<std::unique_ptr<widget>> left;
+        std::vector<std::unique_ptr<widget_s>> left;
         left.push_back(
             make_plot<std::vector<float>>(
                 "pipe pressure (pascals)",
@@ -430,7 +427,7 @@ public:
             make_plot<std::vector<float>>(
                 "audio signal",
                 [this](auto)-> auto& {
-                    return engine->get_audio_signal();
+                    return engine->get_audio_signal_front();
                 },
                 -1, 1, true
             )
@@ -438,8 +435,8 @@ public:
         left.push_back(
             make_plot<std::vector<size_t>>(
                 "producer audio queue size",
-                [](auto)-> auto& {
-                    return ensim::get_buffer_size_history();
+                [this](auto)-> auto& {
+                    return engine->get_buffer_size_history();
                 },
                 -1, 1, false
             )
@@ -473,15 +470,15 @@ public:
     }
 };
 
-struct figure
+struct figure_s
 {
     Model model = {};
 
-    figure() = default;
-    figure(const figure&) = delete;
-    figure& operator=(const figure&) = delete;
-    figure& operator=(figure&&) = delete;
-    figure(figure&&) = delete;
+    figure_s() = default;
+    figure_s(const figure_s&) = delete;
+    figure_s& operator=(const figure_s&) = delete;
+    figure_s& operator=(figure_s&&) = delete;
+    figure_s(figure_s&&) = delete;
 
     void load(const Mesh& mesh)
     {
@@ -489,15 +486,15 @@ struct figure
         model = LoadModelFromMesh(mesh);
     }
 
-    ~figure()
+    ~figure_s()
     {
         UnloadModel(model);
     }
 };
 
-struct shape
+struct shape_s
 {
-    struct figure figure = {};
+    figure_s figure = {};
     Color color = {};
     Vector3 rotation = {};
     Vector3 position = {};
@@ -514,9 +511,23 @@ float calc_circle_radius_m(const float area_m2)
     return std::sqrt(area_m2 / std::numbers::pi_v<float>);
 }
 
-class part
+struct link_s
 {
-protected:
+    static constexpr float radius_m = 0.002f;
+    static constexpr int sides = 6;
+    Vector3 from = {};
+    Vector3 to = {};
+    Color color = BLUE;
+
+    void draw() const
+    {
+        DrawCylinderEx(from, to, radius_m, radius_m, sides, color);
+    }
+};
+
+struct part_s
+{
+    static constexpr Vector3 render_scale = { 1.0f, 1.0f, 1.0f };
     float x = 0.0;
     float z = 0.0;
     size_t x_id = 0;
@@ -524,8 +535,9 @@ protected:
     bool panicking = false;
     size_t panicks = 0;
     Vector3 origin = {};
+    std::optional<link_s> connection = std::nullopt;
 
-    part(const float x, const float z)
+    part_s(const float x, const float z)
         : x(x * g_grid_step_size)
         , z(z * g_grid_step_size)
         , x_id(x)
@@ -539,31 +551,71 @@ protected:
         panicking ^= panicks ++ % g_panic_fps == 0;
     }
 
-public:
+    static void draw_wire(const shape_s& shape, const Color color)
+    {
+        static constexpr float depth_bias = 1e-4f;
+        const Matrix projection = rlGetMatrixProjection();
+        Matrix biased = projection;
+        biased.m10 += depth_bias;
+        rlSetMatrixProjection(biased);
+        DrawModelWiresEx(shape.figure.model, shape.position, shape.rotation, shape.theta_degrees, render_scale, color);
+        rlSetMatrixProjection(projection);
+    }
+
     size_t get_x_id() const { return x_id; }
     size_t get_y_id() const { return y_id; }
-    virtual std::span<const shape> get_shapes() const = 0;
+    virtual std::span<const shape_s> get_shapes() const = 0;
     virtual void update() = 0;
-    virtual ~part() = default;
+    virtual ~part_s() = default;
+
+    virtual void draw_fills() const
+    {
+        for(const auto& shape: get_shapes())
+        {
+            DrawModelEx(shape.figure.model, shape.position, shape.rotation, shape.theta_degrees, render_scale, BLACK);
+        }
+    }
+
+    virtual void draw_wires(const bool selected) const
+    {
+        for(const auto& shape: get_shapes())
+        {
+            draw_wire(shape, selected ? BLUE : shape.color);
+        }
+    }
+
+    void draw_link() const
+    {
+        if(connection)
+        {
+            connection->draw();
+        }
+    }
 };
 
-class port: public part
+struct port_s: part_s
 {
-    std::array<shape, 1> shapes = {};
+    static constexpr float depth_m = g_grid_step_size / 32.0f;
+    std::array<shape_s, 1> shapes = {};
     float radius_m = 0.0f;
-    sample<float> get_open_ratio;
+    sample_u<float> get_open_ratio;
 
-public:
-    port(const float x,
+    port_s(const float x,
          const float z,
          const float area_m2,
-         const sample<float> get_open_ratio)
-        : part(x, z)
+         const sample_u<float> get_open_ratio,
+         const std::optional<Vector3> link_to = std::nullopt,
+         const Color link_color = BLUE)
+        : part_s(x, z)
         , radius_m(calc_circle_radius_m(area_m2))
         , get_open_ratio(get_open_ratio)
         {
-            shapes[0].figure.load(GenMeshCylinder(radius_m, 0.0f, g_mesh_slices));
-            shapes[0].figure.model.transform = MatrixRotateX(g_rot90_r);
+            shapes[0].figure.load(GenMeshCylinder(radius_m, depth_m, g_mesh_slices));
+            shapes[0].figure.model.transform = MatrixTranslate(0.0f, -0.5f * depth_m, 0.0f) * MatrixRotateX(g_rot90_r);
+            if(link_to)
+            {
+                connection = { origin + Vector3(0.0f, radius_m, 0.5f * (g_grid_step_size + depth_m)), *link_to, link_color };
+            }
         }
 
     void update() override
@@ -575,25 +627,24 @@ public:
         shapes[0].color = ColorLerp(RED, GREEN, get_open_ratio());
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
         return shapes;
     }
 };
 
-class chamber: public part
+struct chamber_s: part_s
 {
     static constexpr float side_m = g_grid_step_size / 2.0f;
-    std::array<shape, 1> shapes = {};
-    sample<bool> get_panic = {};
+    std::array<shape_s, 1> shapes = {};
+    sample_u<bool> get_panic = {};
 
-public:
-    chamber(
+    chamber_s(
         const float x,
         const float z,
         const float volume_m3,
-        const sample<bool> get_panic)
-        : part(x, z)
+        const sample_u<bool> get_panic)
+        : part_s(x, z)
         , get_panic(get_panic)
         {
             const float height_m = volume_m3 / (side_m * side_m);
@@ -611,27 +662,25 @@ public:
         shapes[0].color = panicking ? RED : WHITE;
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
         return shapes;
     }
 };
 
-class disk: public part
+struct disk_s: part_s
 {
-protected:
     static constexpr float density_kg_per_m3 = 7600.0f;
-    std::array<shape, 1> shapes = {};
-    sample<float> get_theta_r = {};
+    std::array<shape_s, 1> shapes = {};
+    sample_u<float> get_theta_r = {};
 
-public:
-    disk(
+    disk_s(
         const float x,
         const float z,
         const float mass_kg,
         const float radius_m,
-        const sample<float> get_theta_r)
-        : part(x, z)
+        const sample_u<float> get_theta_r)
+        : part_s(x, z)
         , get_theta_r(get_theta_r)
         {
             const float height_m = calc_cylinder_height_m(mass_kg / density_kg_per_m3, radius_m);
@@ -647,33 +696,32 @@ public:
         shapes[0].color = WHITE;
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
         return shapes;
     }
 };
 
-class pop_disk: public disk
+struct pop_disk_s: disk_s
 {
     static constexpr float pop_by = 0.25f * g_grid_step_size;
-    sample<bool> pop = {};
+    sample_u<bool> pop = {};
 
-public:
-    pop_disk(
+    pop_disk_s(
         const float x,
         const float z,
         const float mass_kg,
         const float radius_m,
-        const sample<float> get_theta_r,
-        const sample<bool> pop)
-        : disk(x, z, mass_kg, radius_m, get_theta_r)
+        const sample_u<float> get_theta_r,
+        const sample_u<bool> pop)
+        : disk_s(x, z, mass_kg, radius_m, get_theta_r)
         , pop(pop)
         {
         }
 
     void update() override
     {
-        disk::update();
+        disk_s::update();
         Vector3 position = origin;
         if(pop())
         {
@@ -683,7 +731,7 @@ public:
     }
 };
 
-class piston: public part
+struct piston_s: part_s
 {
     float head_height_m = 0.0f;
     float conrod_width_m = 0.015f;
@@ -691,25 +739,24 @@ class piston: public part
     float counter_weight_height_m = 0.0f;
     float counter_weight_depth_m = 2.0f * conrod_depth_m;
     float counter_weight_width_m = 2.0f * conrod_width_m;
-    std::array<shape, 3> shapes = {};
-    sample<float> get_pin_y_m = {};
-    sample<float> get_pin_phi_r = {};
-    sample<float> get_crank_theta_r = {};
-    sample<bool> get_panic = {};
+    std::array<shape_s, 3> shapes = {};
+    sample_u<float> get_pin_y_m = {};
+    sample_u<float> get_pin_phi_r = {};
+    sample_u<float> get_crank_theta_r = {};
+    sample_u<bool> get_panic = {};
 
-public:
-    piston(
+    piston_s(
         const float x,
         const float z,
         const float head_radius_m,
         const float head_height_m,
         const float conrod_height_m,
         const float crank_diameter_m,
-        const sample<float> get_pin_y_m,
-        const sample<float> get_pin_phi_r,
-        const sample<float> get_crank_theta_r,
-        const sample<bool> get_panic)
-        : part(x, z)
+        const sample_u<float> get_pin_y_m,
+        const sample_u<float> get_pin_phi_r,
+        const sample_u<float> get_crank_theta_r,
+        const sample_u<bool> get_panic)
+        : part_s(x, z)
         , head_height_m(head_height_m)
         , counter_weight_height_m(1.2f * crank_diameter_m)
         , get_pin_y_m(get_pin_y_m)
@@ -743,47 +790,56 @@ public:
         shapes[2].color = panicking ? RED : WHITE;
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
         return shapes;
     }
 };
 
-class pipe: public part
+struct pipe_s: part_s
 {
     static constexpr float radius_m = 0.025f;
     static constexpr size_t capacity = 1024;
-    std::array<shape, capacity> shapes = {};
+    std::array<shape_s, capacity> shapes = {};
     float y = 0;
     size_t cells = 0;
-    signal<std::vector<float>> get_pipe_pressure = {};
+    signal_u<std::vector<float>> get_pipe_pressure = {};
     float min_pressure_pa = 0.0f;
     float max_pressure_pa = 0.0f;
+    float length_m = 0.0f;
+    float cell_height_m = 0.0f;
 
-public:
-    pipe(
+    Vector3 calc_cell_point(const size_t cell, const float h) const
+    {
+        return origin + Vector3Transform(Vector3(0.0f, h, 0.0f), shapes[cell].figure.model.transform);
+    }
+
+    pipe_s(
         const float x,
         const float y,
         const float z,
         const float length_m,
         const size_t cells,
-        const signal<std::vector<float>> get_pipe_pressure,
+        const signal_u<std::vector<float>> get_pipe_pressure,
         const float min_pressure_pa,
-        const float max_pressure_pa)
-        : part(x, z)
+        const float max_pressure_pa,
+        const Vector3 link_to)
+        : part_s(x, z)
         , y(y)
         , cells(cells)
         , get_pipe_pressure(get_pipe_pressure)
         , min_pressure_pa(min_pressure_pa)
         , max_pressure_pa(max_pressure_pa)
+        , length_m(length_m)
+        , cell_height_m(length_m / cells)
         {
             const float yy = y * g_grid_step_size;
-            const float cell_height_m = length_m / cells;
             for(size_t i = 0; i < cells; i++)
             {
                 shapes[i].figure.load(GenMeshCylinder(radius_m, cell_height_m, g_mesh_slices));
                 shapes[i].figure.model.transform = MatrixRotateZ(g_rot90_r) * MatrixTranslate(i * cell_height_m, yy, 0.0f);
             }
+            connection = { calc_cell_point(cells - 1, cell_height_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] };
         }
 
     void update() override
@@ -793,7 +849,7 @@ public:
         if(pipe_pressure.size() == cells)
         {
             size_t cell = 0;
-            for(auto& shape: shapes)
+            for(auto& shape: std::span(shapes).first(cells))
             {
                 const float cell_pressure_pa = pipe_pressure[cell];
                 const float ratio = (cell_pressure_pa - min_pressure_pa) / (max_pressure_pa - min_pressure_pa);
@@ -806,29 +862,34 @@ public:
         }
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
-        const std::span<const shape> full = shapes;
-        const std::span<const shape> less = full.first(cells);
+        const std::span<const shape_s> full = shapes;
+        const std::span<const shape_s> less = full.first(cells);
         return less;
+    }
+
+    Vector3 calc_connect_point(const float connect_m) const
+    {
+        const size_t cell = std::max<size_t>(1, connect_m / length_m * (cells - 1));
+        return calc_cell_point(cell, 0.5f * cell_height_m);
     }
 };
 
-class room: public part
+struct room_s: part_s
 {
     static constexpr float sphere_radius_m = 0.05;
-    std::array<shape, 3> shapes = {};
+    std::array<shape_s, 3> shapes = {};
     std::tuple<float,float,float> mic_position;
     std::tuple<float,float,float> impulse_position;
 
-public:
-    room(
+    room_s(
         const float x,
         const float z,
         const std::tuple<float,float,float> dimensions,
         const std::tuple<float,float,float> mic_position,
         const std::tuple<float,float,float> impulse_position)
-        : part(x, z)
+        : part_s(x, z)
         , mic_position(mic_position)
         , impulse_position(impulse_position)
         {
@@ -842,6 +903,10 @@ public:
                 shapes[2].figure.load(GenMeshSphere(sphere_radius_m, g_mesh_slices, g_mesh_slices));
             }
         }
+
+    void draw_fills() const override
+    {
+    }
 
     void update() override
     {
@@ -859,18 +924,23 @@ public:
         }
     }
 
-    std::span<const shape> get_shapes() const override
+    std::span<const shape_s> get_shapes() const override
     {
         return shapes;
     }
+
+    Vector3 calc_impulse_point() const
+    {
+        const auto [x_m, y_m, z_m] = impulse_position;
+        return origin + Vector3(x_m, y_m, z_m);
+    }
 };
 
-class parts
+struct parts_s
 {
-    std::vector<std::unique_ptr<part>> self = {};
-    ensim::engine* engine = nullptr;
+    std::vector<std::unique_ptr<part_s>> self = {};
+    ensim_n::engine_s* engine = nullptr;
 
-public:
     auto begin()
     {
         return self.begin();
@@ -891,25 +961,58 @@ public:
         return self.end();
     }
 
-    void set(ensim::engine* engine)
+    void set(ensim_n::engine_s* engine)
     {
         self.clear();
         this->engine = engine;
         const size_t w = engine->get_width();
         const size_t h = engine->get_height();
+        const size_t pipe_count = engine->get_pipe_count();
+        const size_t audio_y = engine->get_audio_y();
+        const float pipe_z = h;
+        const float room_z = h + 2;
+
+        auto room_part = std::make_unique<room_s>(
+            0,
+            room_z,
+            engine->get_room_dimensions_m(),
+            engine->get_mic_position(),
+            engine->get_impulse_position()
+        );
+        const Vector3 impulse_point = room_part->calc_impulse_point();
+        self.push_back(std::move(room_part));
+        std::vector<const pipe_s*> pipes = {};
+        for(size_t y = 0; y < pipe_count; y++)
+        {
+            auto pipe_part = std::make_unique<pipe_s>(
+                0.0f,
+                y,
+                pipe_z,
+                engine->get_pipe_length_m(y),
+                engine->get_pipe_cells(),
+                [this](auto signal)-> const std::vector<float>& {
+                    return this->engine->get_pipe_pressure_signal(signal);
+                },
+                engine->get_pipe_min_static_pressure_pa(y),
+                engine->get_pipe_max_static_pressure_pa(y),
+                impulse_point
+             );
+            pipes.push_back(pipe_part.get());
+            self.push_back(std::move(pipe_part));
+        }
         for(size_t x = 0; x < w; x++)
         for(size_t y = 0; y < h; y++)
         {
             const float xx = x;
             const float zz = y;
+            const size_t connect_pipe = engine->get_piston_connect_pipe(x);
             if(y == engine->get_source_y() or y == engine->get_sink_y())
             {
-                // Do not draw
             }
             else
             if(y == engine->get_piston_y())
             {
-                self.push_back(std::make_unique<piston>(
+                self.push_back(std::make_unique<piston_s>(
                     xx,
                     zz,
                     engine->get_piston_head_radius_m(x),
@@ -931,7 +1034,7 @@ public:
             }
             else
             {
-                self.push_back(std::make_unique<chamber>(
+                self.push_back(std::make_unique<chamber_s>(
                     xx,
                     zz,
                     engine->get_chamber_volume_m3(x, y),
@@ -939,20 +1042,21 @@ public:
                         return this->engine->get_panic(x, y);
                     }));
             }
-            self.push_back(std::make_unique<port>(
+            self.push_back(std::make_unique<port_s>(
                 xx,
                 zz,
                 engine->get_port_flow_area_m2(x, y),
                 [this, x, y]()-> auto {
                     return this->engine->get_port_open_ratio(x, y);
-                }));
+                },
+                y == audio_y ? std::optional(pipes[connect_pipe]->calc_connect_point(engine->get_piston_connect_m(x))) : std::nullopt,
+                g_plot_signal_colors[connect_pipe]));
         }
         const float flywheel_x = w;
         const float flywheel_z = engine->get_piston_y();
         const float load_x = flywheel_x + 1;
         const float load_z = flywheel_z;
-        const float pipe_z = h;
-        self.push_back(std::make_unique<pop_disk>(
+        self.push_back(std::make_unique<pop_disk_s>(
             flywheel_x,
             flywheel_z,
             engine->get_flywheel_mass_kg(),
@@ -963,7 +1067,7 @@ public:
             [this]()-> auto {
                 return this->engine->get_clutch_disengaged();
             }));
-        self.push_back(std::make_unique<disk>(
+        self.push_back(std::make_unique<disk_s>(
             load_x,
             load_z,
             engine->get_load_mass_kg(),
@@ -971,29 +1075,6 @@ public:
             [this]()-> auto {
                 return this->engine->get_load_theta_r();
             }));
-        for(size_t y = 0; y < engine->get_pipe_count(); y++)
-        {
-            self.push_back(std::make_unique<pipe>(
-                0.0f,
-                y,
-                pipe_z,
-                engine->get_pipe_length_m(y),
-                engine->get_pipe_cells(),
-                [this](auto signal)-> const std::vector<float>& {
-                    return this->engine->get_pipe_pressure_signal(signal);
-                },
-                120000.0f, // TODO: PER engine
-                140000.0f
-             ));
-        }
-        const float room_z = h + 2;
-        self.push_back(std::make_unique<room>(
-            0,
-            room_z,
-            engine->get_room_dimensions_m(),
-            engine->get_mic_position(),
-            engine->get_impulse_position()
-        ));
     }
 
     void update()
@@ -1005,7 +1086,7 @@ public:
     }
 };
 
-struct look
+struct look_s
 {
     static constexpr float max_pitch_r = std::numbers::pi_v<float> / 2.1f;
     static constexpr float min_pitch_r = 0.0f;
@@ -1040,31 +1121,72 @@ struct look
     }
 };
 
-class window
+using engines_u = std::span<const std::unique_ptr<ensim_n::engine_s>>;
+
+struct audio_s
+{
+    static constexpr int bit_depth = 32;
+    static constexpr int channels = 1;
+    static constexpr size_t buffer_size = 4096;
+    static inline std::atomic<ensim_n::engine_s*> engine = nullptr;
+    AudioStream stream = {};
+
+    static void callback(void* const data, const unsigned frames)
+    {
+        float* const buffer = static_cast<float*>(data);
+        ensim_n::engine_s* const selected = engine;
+        if(selected)
+        {
+            const std::vector<float>& block = selected->consume(frames);
+            std::copy(block.begin(), block.end(), buffer);
+        }
+        else
+        {
+            std::fill_n(buffer, frames, 0.0f);
+        }
+    }
+
+    audio_s()
+    {
+        InitAudioDevice();
+        SetAudioStreamBufferSizeDefault(buffer_size);
+        stream = LoadAudioStream(ensim_n::g_sample_rate_hz, bit_depth, channels);
+        SetAudioStreamCallback(stream, callback);
+        PlayAudioStream(stream);
+    }
+
+    ~audio_s()
+    {
+        UnloadAudioStream(stream);
+        CloseAudioDevice();
+    }
+};
+
+struct window_s
 {
     static constexpr float grid_steps = 60.0f;
-    static constexpr Vector3 render_scale = { 1.0f, 1.0f, 1.0f };
     static constexpr const char* name = "ensim5";
-    ensim::engine* engine = {};
-    struct look look = {};
+    static constexpr int name_font_size = 20;
+    ensim_n::engine_s* engine = {};
+    look_s look = {};
     float throttle_ratio = 0.0f;
+    size_t selected = 2;
 
-public:
-    window()
+    window_s()
     {
-        SetConfigFlags(FLAG_VSYNC_HINT);
+        SetConfigFlags(FLAG_VSYNC_HINT | FLAG_FULLSCREEN_MODE);
         InitWindow(g_xres_p, g_yres_p, name);
         SetTargetFPS(g_fps);
         HideCursor();
         SetTraceLogLevel(LOG_WARNING);
     }
 
-    ~window()
+    ~window_s()
     {
         CloseWindow();
     }
 
-    void draw(const widgets& widgets)
+    void draw(const widgets_s& widgets)
     {
         for(const auto& widget: widgets)
         {
@@ -1072,18 +1194,14 @@ public:
         }
     }
 
-    void draw(const part& part)
+    void draw(const part_s& part)
     {
-        const auto shapes = part.get_shapes();
-        for(const auto& shape: shapes)
-        {
-            const bool selected = part.get_x_id() == look.x and part.get_y_id() == look.y;
-            const Color color = selected ? BLUE : shape.color;
-            DrawModelWiresEx(shape.figure.model, shape.position, shape.rotation, shape.theta_degrees, render_scale, color);
-        }
+        const bool selected = part.get_x_id() == look.x and part.get_y_id() == look.y;
+        part.draw_fills();
+        part.draw_wires(selected);
     }
 
-    void draw(const parts& parts)
+    void draw(const parts_s& parts)
     {
         BeginMode3D(look.camera);
         DrawGrid(grid_steps, g_grid_step_size);
@@ -1091,16 +1209,29 @@ public:
         {
             draw(*part.get());
         }
+        for(const auto& part: parts)
+        {
+            part->draw_link();
+        }
         EndMode3D();
     }
 
-    void draw(const widgets& widgets, const parts& parts)
+    void draw_name()
+    {
+        const std::string name(engine->get_name());
+        const int width_p = MeasureText(name.c_str(), name_font_size);
+        DrawText(name.c_str(), g_xmid_p - width_p / 2.0f, g_margin_p, name_font_size, WHITE);
+    }
+
+    void draw(const widgets_s& widgets, parts_s& parts)
     {
         BeginDrawing();
         ClearBackground(BLACK);
         engine->set_swap_lock_on();
+        handle_part_updates(parts);
         draw(parts);
         draw(widgets);
+        draw_name();
         engine->set_swap_lock_off();
         EndDrawing();
     }
@@ -1198,27 +1329,44 @@ public:
         engine->set_logger(look.x, look.y);
     }
 
-    void handle_part_updates(parts& parts)
+    void handle_part_updates(parts_s& parts)
     {
         parts.update();
     }
 
-    void loop(const widgets& widgets, parts& parts)
+    void handle_select(widgets_s& widgets, parts_s& parts, const engines_u engines)
     {
+        const bool held = IsKeyDown(KEY_PERIOD) or IsKeyDown(KEY_COMMA) or IsKeyDown(KEY_SPACE);
+        const int step = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT);
+        if(step != 0 and not held)
+        {
+            selected = (selected + engines.size() + step) % engines.size();
+            set(widgets, parts, engines[selected].get());
+        }
+    }
+
+    void loop(widgets_s& widgets, parts_s& parts, const engines_u engines)
+    {
+        selected = engines.size() - 1;
+        set(widgets, parts, engines[selected].get());
         while(not done())
         {
             handle_input();
+            handle_select(widgets, parts, engines);
             handle_look();
-            handle_part_updates(parts);
             draw(widgets, parts);
         }
     }
 
-    void set(ensim::engine* other)
+    void set(widgets_s& widgets, parts_s& parts, ensim_n::engine_s* other)
     {
         engine = other;
-        look.x = engine->get_width() - 1;;
+        throttle_ratio = engine->get_throttle();
+        look.x = engine->get_width() - 1;
         look.y = engine->get_piston_y();
+        widgets.set(engine);
+        parts.set(engine);
+        audio_s::engine = engine;
     }
 
     bool done()
@@ -1226,59 +1374,20 @@ public:
         return WindowShouldClose();
     }
 };
-
-class audio
-{
-    static constexpr int bit_depth = 32;
-    static constexpr int channels = 1;
-    static constexpr size_t buffer_size = 4096;
-    AudioStream stream = {};
-
-    static void callback(void* const data, const unsigned frames)
-    {
-        float* const buffer = static_cast<float*>(data);
-        const std::vector<float>& block = ensim::consume(frames);
-        std::copy(block.begin(), block.end(), buffer);
-    };
-
-public:
-    audio()
-    {
-        InitAudioDevice();
-        SetAudioStreamBufferSizeDefault(buffer_size);
-        stream = LoadAudioStream(ensim::g_sample_rate_hz, bit_depth, channels);
-        SetAudioStreamCallback(stream, callback);
-        PlayAudioStream(stream);
-    }
-
-    ~audio()
-    {
-        UnloadAudioStream(stream);
-        CloseAudioDevice();
-    }
-};
-
-void set(window& window, widgets& widgets, parts& parts, ensim::engine* engine)
-{
-    window.set(engine);
-    widgets.set(engine);
-    ensim::attach(engine);
-    parts.set(engine);
-}
 }
 
 int main()
 {
-    std::unique_ptr<ensim::engine> engine = ensim::new_engine(ensim::type::i3_1500cc);
-    gui::window window;
-    gui::widgets widgets;
-    gui::audio audio;
-    gui::parts parts;
-    set(window, widgets, parts, engine.get());
-    window.loop(widgets, parts);
-    ensim::kill();
+    const std::unique_ptr<ensim_n::engine_s> engines[] = {
+        ensim_n::new_engine(ensim_n::type_e::trx450r),
+        ensim_n::new_engine(ensim_n::type_e::i3_1500cc),
+        ensim_n::new_engine(ensim_n::type_e::i5_2400cc),
+        ensim_n::new_engine(ensim_n::type_e::i8_2400cc),
+        ensim_n::new_engine(ensim_n::type_e::i4_2000cc),
+    };
+    gui_n::window_s window;
+    gui_n::widgets_s widgets;
+    gui_n::audio_s audio;
+    gui_n::parts_s parts;
+    window.loop(widgets, parts, engines);
 }
-
-// TODO
-// * add semicircle for counter balance mass
-// * add flywheel

@@ -2,14 +2,16 @@
 
 #include <array>
 #include <numbers>
+#include <chrono>
 #include <cmath>
 #include <mutex>
 #include <cassert>
 #include <atomic>
+#include <thread>
 
 #define fn __attribute__((used))
 
-namespace ensim {
+namespace ensim_n {
 
 constexpr size_t g_cacheline_size = std::hardware_destructive_interference_size;
 constexpr double g_dt_s = 1.0 / g_sample_rate_hz;
@@ -51,8 +53,20 @@ fn inline T cuberoot(const T value)
     return exp(log(value) / static_cast<T>(3.0));
 }
 
+/*
+ *      a ma + b mb
+ * x = -------------
+ *        ma + mb
+ */
+
+template<typename T>
+fn inline T mix(const T a, const T ma, const T b, const T mb)
+{
+    return (a * ma + b * mb) / (ma + mb);
+}
+
 template<size_t H, size_t PY>
-struct flow
+struct flow_s
 {
     static constexpr size_t N = H - 1;
     static_assert(N % 2 == 0);
@@ -69,8 +83,12 @@ struct flow
     std::array<double, H> chamber_dynamic_temperature_k = {};
     std::array<double, H> chamber_total_temperature_k = {};
     std::array<double, H> chamber_mass_kg = {};
+    std::array<double, H> chamber_air_ratio = {};
+    std::array<double, H> chamber_fuel_ratio = {};
+    std::array<double, H> chamber_burned_ratio = {};
     std::array<double, H> chamber_bulk_momentum_kg_m_per_s = {};
     std::array<double, H> nozzle_mach = {};
+    std::array<double, H> nozzle_direction = {};
     std::array<double, H> nozzle_velocity_m_per_s = {};
     std::array<double, H> nozzle_static_density_kg_per_m3 = {};
     std::array<double, H> nozzle_static_temperature_k = {};
@@ -80,7 +98,7 @@ struct flow
     std::array<bool, H> panic = {};
     double piston_injector_enabled = 0.0;
     double piston_chamber_flame_height_m = 0.0;
-    double piston_chamber_mass_burned_m3 = 0.0;
+    double piston_chamber_mass_burned_kg = 0.0;
     double piston_chamber_radius_m = 0.0;
     bool piston_chamber_on_fire = false;
 
@@ -96,6 +114,8 @@ struct flow
         {
             chamber_static_temperature_k[i] = g_ambient_temperature_k;
             chamber_static_pressure_pa[i] = g_ambient_pressure_pa;
+            chamber_air_ratio[i] = 1.0;
+            chamber_fuel_ratio[i] = 0.0;
         }
         for(size_t i = 0; i < H; i++)
         {
@@ -159,7 +179,8 @@ struct flow
             const double M = direction * sqrt(X * (Y - 1.0));
             const double A = chamber_nozzle_real_flow_area_m2[i];
             const double mute = A == 0.0 ? 0.0 : 1.0;
-            nozzle_mach[i] = mute * M;
+            nozzle_mach[i] = mute * clamper(M, -1.0, 1.0);
+            nozzle_direction[i] = direction;
         }
     }
 
@@ -214,9 +235,11 @@ struct flow
     {
         for(size_t i = 0; i < N; i++)
         {
+            const size_t j = i + 1;
             const double Rs = g_specific_gas_constant_j_per_kg_k;
-            const double Tt = chamber_total_temperature_k[i];
             const double M = nozzle_mach[i];
+            const double d = nozzle_direction[i];
+            const double Tt = d > 0.0 ? chamber_total_temperature_k[i] : chamber_total_temperature_k[j];
             const double X = g_gamma * Rs * Tt;
             const double Y = 0.5 * (g_gamma - 1.0) * M * M;
             const double u = M * sqrt(X / (1.0 + Y));
@@ -239,10 +262,12 @@ struct flow
     {
         for(size_t i = 0; i < N; i++)
         {
-            const double Pt = chamber_total_pressure_pa[i];
+            const size_t j = i + 1;
             const double Rs = g_specific_gas_constant_j_per_kg_k;
-            const double Tt = chamber_total_temperature_k[i];
             const double M = nozzle_mach[i];
+            const double d = nozzle_direction[i];
+            const double Pt = d > 0.0 ? chamber_total_pressure_pa[i] : chamber_total_pressure_pa[j];
+            const double Tt = d > 0.0 ? chamber_total_temperature_k[i] : chamber_total_temperature_k[j];
             const double pt = Pt / (Rs * Tt);
 
             /*
@@ -271,8 +296,10 @@ struct flow
     {
         for(size_t i = 0; i < N; i++)
         {
-            const double Tt = chamber_total_temperature_k[i];
+            const size_t j = i + 1;
             const double M = nozzle_mach[i];
+            const double d = nozzle_direction[i];
+            const double Tt = d > 0.0 ? chamber_total_temperature_k[i] : chamber_total_temperature_k[j];
             const double Tns = Tt / (1.0 + 0.5 * (g_gamma - 1.0) * M * M);
             nozzle_static_temperature_k[i] = Tns;
         }
@@ -355,42 +382,35 @@ struct flow
     }
 
     /*
-     *       Ts m + Tp dm
-     * Ts = --------------
-     *          m + dm
+     *      Cv Ts m + Cp Tp dm     Ts m + y Tp dm
+     * Ts = ------------------- = ----------------
+     *        Cv (m + dm)              m + dm
+     *
      */
 
-    fn void calc_forward_energy_transfers()
+    fn void calc_energy_transfers()
     {
         for(size_t i = 0; i < N; i++)
         {
             const size_t j = i + 1;
             const double dm = parcel_mass_kg[i];
-            const double m = chamber_mass_kg[j];
             const double Tsp = parcel_static_temperature_k[i];
-            const double Ts0 = chamber_static_temperature_k[j];
-            const double Ts1 = (Ts0 * m + Tsp * dm) / (m + dm);
-            chamber_static_temperature_k[j] = dm > 0.0 ? Ts1 : Ts0;
+            const double Tsi = chamber_static_temperature_k[i];
+            const double Tsj = chamber_static_temperature_k[j];
+            const double mi = chamber_mass_kg[i];
+            const double mj = chamber_mass_kg[j];
+            const double Hp = g_gamma * Tsp;
+            chamber_static_temperature_k[i] = dm < 0.0 ? mix(Tsi, mi, Hp, -dm) : Tsi;
+            chamber_static_temperature_k[j] = dm > 0.0 ? mix(Tsj, mj, Hp, dm) : Tsj;
         }
     }
 
-    fn void calc_reverse_energy_transfers()
-    {
-        for(size_t i = N; i > 0; i--)
-        {
-            const double dm = parcel_mass_kg[i];
-            const double m = chamber_mass_kg[i];
-            const double Tsp = parcel_static_temperature_k[i];
-            const double Ts0 = chamber_static_temperature_k[i];
-            const double Ts1 = (Ts0 * m - Tsp * dm) / (m - dm);
-            chamber_static_temperature_k[i] = dm < 0.0 ? Ts1 : Ts0;
-        }
-    }
-
-    /*                  y - 1
+    /*
+     *                  y - 1
      *               m1
      * Ts2 = Ts1 * (----)
      *               m2
+     *
      */
 
     fn void calc_mass_transfers()
@@ -411,9 +431,15 @@ struct flow
              *
              */
 
+            const double ap = dm > 0.0 ? chamber_air_ratio[i] : chamber_air_ratio[j];
+            const double fp = dm > 0.0 ? chamber_fuel_ratio[i] : chamber_fuel_ratio[j];
+            chamber_air_ratio[i] = mix(chamber_air_ratio[i], mi, ap, -dm);
+            chamber_air_ratio[j] = mix(chamber_air_ratio[j], mj, ap, dm);
+            chamber_fuel_ratio[i] = mix(chamber_fuel_ratio[i], mi, fp, -dm);
+            chamber_fuel_ratio[j] = mix(chamber_fuel_ratio[j], mj, fp, dm);
             static_assert(g_gamma == 1.5);
-            chamber_static_temperature_k[i] *= sqrt(m0 / mi);
-            chamber_static_temperature_k[j] *= sqrt(m1 / mj);
+            chamber_static_temperature_k[i] *= dm > 0.0 ? sqrt(m0 / mi) : 1.0;
+            chamber_static_temperature_k[j] *= dm < 0.0 ? sqrt(m1 / mj) : 1.0;
             chamber_mass_kg[i] = m0;
             chamber_mass_kg[j] = m1;
         }
@@ -480,10 +506,30 @@ struct flow
         }
     }
 
+    /*
+     *               Xa
+     * mf = max(dm (-----  - Xf), 0)
+     *               AFR
+     */
+
+    fn void calc_port_injection()
+    {
+        const size_t i = PY - 2;
+        const size_t j = PY - 1;
+        const double dm = fmax(parcel_mass_kg[i], 0.0);
+        const double Xa = chamber_air_ratio[i];
+        const double Xf = chamber_fuel_ratio[i];
+        const double mf = piston_injector_enabled * fmax(dm * (Xa / g_stoich_air_fuel_ratio - Xf), 0.0);
+        const double M = chamber_mass_kg[j];
+        chamber_air_ratio[j] = mix(chamber_air_ratio[j], M, 0.0, mf);
+        chamber_fuel_ratio[j] = mix(chamber_fuel_ratio[j], M, 1.0, mf);
+        chamber_mass_kg[j] = M + mf;
+    }
+
     fn void ignite_piston_chamber()
     {
         piston_chamber_flame_height_m = 0.0;
-        piston_chamber_mass_burned_m3 = 0.0;
+        piston_chamber_mass_burned_kg = 0.0;
         piston_chamber_on_fire = true;
     }
 
@@ -542,27 +588,44 @@ struct flow
             const double Mb = Vb * p;
 
             /*
+             *              Mb                                Ma
+             * k = ----------------------   mf = k * min(Mf, -----)   Q = mf * LHV
+             *      max(M - Mburned, Mb)                      AFR
+             *
              *             Q
              * Ts = Ts + ------
              *            M Cv
              *
              */
 
-            const double TMb = piston_chamber_mass_burned_m3 + Mb;
-            if(TMb / M < 1.0)
-            {
-                const double MFb = Mb / (1.0 + g_stoich_air_fuel_ratio);
-                const double Q = MFb * g_energy_octane_j_per_kg;
-                const double Cv = g_cv_j_per_kg_k;
-                const double dTs = Q / (M * Cv);
-                chamber_static_temperature_k[PY] += dTs;
-            }
-            else
-            {
-                piston_chamber_on_fire = false;
-            }
+            const double TMb = piston_chamber_mass_burned_kg + Mb;
+            const double k = Mb / fmax(M - piston_chamber_mass_burned_kg, Mb);
+            const double Ma = M * chamber_air_ratio[PY];
+            const double Mf = M * chamber_fuel_ratio[PY];
+            const double MFb = k * fmin(Mf, Ma / g_stoich_air_fuel_ratio);
+            chamber_air_ratio[PY] -= MFb * g_stoich_air_fuel_ratio / M;
+            chamber_fuel_ratio[PY] -= MFb / M;
+            const double Q = MFb * g_energy_octane_j_per_kg;
+            const double Cv = g_cv_j_per_kg_k;
+            const double dTs = Q / (M * Cv);
+            chamber_static_temperature_k[PY] += dTs;
+            piston_chamber_on_fire = TMb < M;
             piston_chamber_flame_height_m = h2;
-            piston_chamber_mass_burned_m3 = TMb;
+            piston_chamber_mass_burned_kg = TMb;
+        }
+    }
+
+    /*
+     *
+     * Xb = 1 - Xa - Xf
+     *
+     */
+
+    fn void calc_burned_ratios()
+    {
+        for(size_t i = 0; i < H; i++)
+        {
+            chamber_burned_ratio[i] = 1.0 - chamber_air_ratio[i] - chamber_fuel_ratio[i];
         }
     }
 
@@ -591,16 +654,17 @@ struct flow
         calc_nozzle_static_temperatures();
         calc_nozzle_parcels();
         calc_compressions();
-        calc_forward_energy_transfers();
-        calc_reverse_energy_transfers();
+        calc_energy_transfers();
         calc_mass_transfers();
+        calc_port_injection();
         calc_combustion();
+        calc_burned_ratios();
         calc_panics();
     }
 };
 
 template<size_t W>
-struct sparkplugs
+struct sparkplugs_s
 {
     static constexpr double fire_delay_theta_r = 1e-1;
     std::array<double, W> engage_theta_r = {};
@@ -636,7 +700,7 @@ struct sparkplugs
 };
 
 template<size_t W>
-struct cams
+struct cams_s
 {
     std::array<double, W> engage_theta_r = {};
     std::array<double, W> ramp_theta_r = {};
@@ -686,7 +750,7 @@ struct cams
 };
 
 template<size_t W>
-struct vtec_cams: cams<W>
+struct vtec_cams_s: cams_s<W>
 {
     double engage_angular_velocity_r_per_s = 0.0;
     double ramp_boost_ratio = 0.0;
@@ -724,7 +788,7 @@ struct vtec_cams: cams<W>
     void just_kicked_in_yo()
     {
         const auto backup = boost_ramp();
-        cams<W>::calc_open_ratios();
+        cams_s<W>::calc_open_ratios();
         boost_gain();
         this->ramp_theta_r = backup;
     }
@@ -736,7 +800,7 @@ struct vtec_cams: cams<W>
 };
 
 template<size_t N>
-struct lerp_table
+struct lerp_table_s
 {
     std::array<double, N> table = {};
 
@@ -758,13 +822,13 @@ struct lerp_table
 };
 
 template<size_t N>
-struct throttle
+struct throttle_s
 {
-    lerp_table<N> mapping = {};
+    lerp_table_s<N> mapping = {};
     double open_ratio = 0.0;
 };
 
-struct limiter
+struct limiter_s
 {
     double max_angular_velocity_r_per_s = 0.0;
     double flywheel_angular_velocity_r_per_s = 0.0;
@@ -796,12 +860,12 @@ struct limiter
     }
 };
 
-struct injector
+struct injector_s
 {
     bool enabled = true;
 };
 
-struct disk
+struct disk_s
 {
     double angular_velocity_r_per_s = 0.0;
     double mass_kg = 0.0;
@@ -828,7 +892,7 @@ struct disk
     }
 };
 
-struct load: disk
+struct load_s: disk_s
 {
     double rod_friction_n_m_s_per_r = 0.0;
     double brake_friction_n_m_s_per_r = 0.0;
@@ -863,7 +927,7 @@ struct load: disk
     }
 };
 
-struct crankshaft: disk
+struct crankshaft_s: disk_s
 {
     fn void update()
     {
@@ -871,7 +935,7 @@ struct crankshaft: disk
     }
 };
 
-struct flywheel: disk
+struct flywheel_s: disk_s
 {
     double theta_r = 0.0;
     double last_theta_r = 0.0;
@@ -901,7 +965,7 @@ struct flywheel: disk
     }
 };
 
-struct clutch
+struct clutch_s
 {
     double damping_coefficient_n_m_s = 0.0;
     bool engaged = false;
@@ -917,7 +981,7 @@ struct clutch
 };
 
 template<size_t N>
-struct gearbox
+struct gearbox_s
 {
     static constexpr size_t last_gear = N - 1;
     std::array<double, N> ratios = {};
@@ -949,7 +1013,7 @@ struct gearbox
  */
 
 template<size_t W>
-struct inline_pistons
+struct inline_pistons_s
 {
     std::array<double, W> diameter_m = {};
     std::array<double, W> crank_throw_length_m = {};
@@ -1202,21 +1266,30 @@ struct inline_pistons
     }
 };
 
-template<size_t WW, size_t L, size_t S>
-struct pipe
+struct piston_connect_s
+{
+    size_t pipe = 0;
+    float connect_m = 0.0f;
+};
+
+template<size_t W, size_t L, size_t S>
+struct pipe_s
 {
     static constexpr size_t M = L - 1;
-    std::array<float, WW> piston_connect_m = {};
     float length_m = 0.0f;
+    float min_static_pressure_pa = 0.0f;
+    float max_static_pressure_pa = 0.0f;
 
-    pipe()
+    pipe_s()
     {
         reset();
     }
 
-    std::array<float, WW> in_velocity_m_per_s = {};
-    std::array<float, WW> in_static_density_kg_per_m3 = {};
-    std::array<float, WW> in_static_temperature_k = {};
+    size_t inlets = 0;
+    std::array<float, W> in_connect_m = {};
+    std::array<float, W> in_velocity_m_per_s = {};
+    std::array<float, W> in_static_density_kg_per_m3 = {};
+    std::array<float, W> in_static_temperature_k = {};
 
     /*
      * Cells. U is Conserved state: F is flux state: Ff is flux face state.
@@ -1365,13 +1438,13 @@ struct pipe
         const float dx_m = length_m / L;
         const float dt_s = g_dt_s / S;
         const float dt_dx = dt_s / dx_m;
-        for(size_t i = 0; i < WW; i++)
+        for(size_t i = 0; i < inlets; i++)
         {
             const float r = in_static_density_kg_per_m3[i];
             const float u = in_velocity_m_per_s[i];
             const float Ts = in_static_temperature_k[i];
             const float Rs = g_specific_gas_constant_j_per_kg_k;
-            const float ratio = piston_connect_m[i] / length_m;
+            const float ratio = in_connect_m[i] / length_m;
             const size_t j = std::max<size_t>(1, ratio * (L - 1));
             const float mdot = fmax(r * u, 0.0f);
             const float H = (calc_rEs_from_Ts(r, u, Ts) + r * Rs * Ts) / r;
@@ -1510,6 +1583,9 @@ struct pipe
     X(chamber_static_pressure_pa)       \
     X(chamber_static_temperature_k)     \
     X(chamber_mass_kg)                  \
+    X(chamber_air_ratio)                \
+    X(chamber_fuel_ratio)               \
+    X(chamber_burned_ratio)             \
     X(nozzle_static_temperature_k)      \
     X(nozzle_static_density_kg_per_m3)  \
     X(nozzle_velocity_m_per_s)          \
@@ -1533,25 +1609,25 @@ constexpr std::array<std::string_view, g_diags_size> g_signal_names = {
     #undef X
 };
 
-struct diags
+struct diags_s
 {
     std::vector<std::vector<double>> front = {};
     std::vector<std::vector<double>> back = {};
 
-    diags()
+    diags_s()
     {
         front.resize(g_diags_size);
         back.resize(g_diags_size);
     }
 };
 
-struct dc_filter
+struct dc_filter_s
 {
     float x_prev = 0.0f;
     float y_prev = 0.0f;
     float alpha = 0.0f;
 
-    dc_filter()
+    dc_filter_s()
     {
         set_cutoff_frequency(5.0f);
     }
@@ -1571,7 +1647,7 @@ struct dc_filter
     }
 };
 
-struct gain_filter
+struct gain_filter_s
 {
     float ratio = 0.0f;
 
@@ -1581,7 +1657,7 @@ struct gain_filter
     }
 };
 
-struct clamp_filter
+struct clamp_filter_s
 {
     float filter(const float x)
     {
@@ -1589,10 +1665,10 @@ struct clamp_filter
     }
 };
 
-struct fade_in_filter
+struct fade_in_filter_s
 {
-    gain_filter gain;
-    clamp_filter clamp;
+    gain_filter_s gain;
+    clamp_filter_s clamp;
 
     float time_s = 3.0;
 
@@ -1605,26 +1681,26 @@ struct fade_in_filter
     }
 };
 
-struct vec3
+struct vec3_s
 {
     double x = {};
     double y = {};
     double z = {};
 };
 
-struct room
+struct room_s
 {
     static constexpr float dc_cutoff_hz = 100.0f;
-    vec3 dim = {};
-    vec3 imp = {};
-    vec3 mic = {};
+    vec3_s dim = {};
+    vec3_s imp = {};
+    vec3_s mic = {};
     double beta = 0.0;
     int order = 0;
     size_t impulse_size = 0;
     std::vector<float> impulse = {};
-    dc_filter filter = {};
+    dc_filter_s filter = {};
 
-    room()
+    room_s()
     {
         filter.set_cutoff_frequency(dc_cutoff_hz);
     }
@@ -1683,7 +1759,7 @@ struct room
     }
 };
 
-struct convolution_filter
+struct convolution_filter_s
 {
     std::vector<float> impulse = {};
     std::vector<float> history = {};
@@ -1728,8 +1804,174 @@ struct convolution_filter
     }
 };
 
-template<size_t W, size_t H>
-struct mailbox
+template<typename T, size_t N>
+struct ring_s
+{
+    std::array<T, N> self = {};
+    size_t head = 0;
+    size_t tail = 0;
+    size_t elems = 0;
+
+    void clear()
+    {
+        head = tail = elems = 0;
+    }
+
+    size_t size() const
+    {
+        return elems;
+    }
+
+    size_t capacity() const
+    {
+        return N;
+    }
+
+    void push_back(const T& value)
+    {
+        self[tail++] = value;
+        tail %= N;
+        if(elems == N)
+        {
+            head++;
+            head %= N;
+        }
+        else
+        {
+            elems++;
+        }
+    }
+
+    bool empty() const
+    {
+        return elems == 0;
+    }
+
+    void pop_front()
+    {
+        if(not empty())
+        {
+            head++;
+            head %= N;
+            elems--;
+        }
+    }
+
+    size_t index(const size_t i) const
+    {
+        return (head + i) % N;
+    }
+
+    T& operator[](const size_t i)
+    {
+        return self[index(i)];
+    }
+
+    const T& operator[](const size_t i) const
+    {
+        return self[index(i)];
+    }
+};
+
+struct producer_s
+{
+    static constexpr size_t block_size = 200;
+    static constexpr size_t queue_size = 4096;
+    static constexpr size_t history_size = 4096;
+    static constexpr int poll_us = 200;
+    engine_s* engine = nullptr;
+    ring_s<float, queue_size> queue = {};
+    ring_s<size_t, history_size> history = {};
+    std::vector<size_t> snapshot = {};
+    std::vector<float> ready = {};
+    std::mutex queue_mutex = {};
+    std::mutex history_mutex = {};
+    std::atomic<bool> done = false;
+    std::thread thread = {};
+
+    producer_s(engine_s* engine)
+        : engine(engine)
+        {
+            snapshot.reserve(history_size);
+        }
+
+    ~producer_s()
+    {
+        if(thread.joinable())
+        {
+            done = true;
+            thread.join();
+        }
+    }
+
+    const std::vector<float>& consume(const size_t samples)
+    {
+        if(not thread.joinable())
+        {
+            thread = std::thread(&producer_s::run, this);
+        }
+        std::lock_guard lock1(queue_mutex);
+        ready.clear();
+        for(size_t i = 0; i < samples; i++)
+        {
+            ready.push_back(queue[0]);
+            queue.pop_front();
+        }
+        std::lock_guard lock2(history_mutex);
+        history.push_back(queue.size());
+        return ready;
+    }
+
+    bool must_produce()
+    {
+        std::lock_guard lock(queue_mutex);
+        return queue.size() + block_size < queue.capacity();
+    }
+
+    bool produce()
+    {
+        if(must_produce())
+        {
+            engine->run(block_size);
+            const std::vector<float>& slice = engine->get_audio_signal();
+            std::lock_guard lock2(queue_mutex);
+            for(float value: slice)
+            {
+                queue.push_back(value);
+            }
+            std::lock_guard lock3(history_mutex);
+            history.push_back(queue.size());
+            return true;
+        }
+        return false;
+    }
+
+    void run()
+    {
+        while(not done)
+        {
+            if(not produce())
+            {
+                const auto delay = std::chrono::microseconds(poll_us);
+                std::this_thread::sleep_for(delay);
+            }
+        }
+    }
+
+    const std::vector<size_t>& get_history()
+    {
+        std::lock_guard lock1(history_mutex);
+        snapshot.clear();
+        for(size_t i = 0; i < history.size(); i++)
+        {
+            snapshot.push_back(history[i]);
+        }
+        return snapshot;
+    }
+};
+
+template<size_t W, size_t H, size_t PIPE_COUNT>
+struct mailbox_s
 {
     struct alignas(g_cacheline_size)
     {
@@ -1770,12 +2012,16 @@ struct mailbox
         std::array<std::atomic<double>, W> pistons_pin_phi_r = {};
         std::array<std::atomic<double>, W> pistons_top_dead_center_m = {};
         std::array<std::atomic<double>, W> pistons_crank_theta_r = {};
+        std::array<std::atomic<float>, W> pistons_connect_m = {};
+        std::array<std::atomic<size_t>, W> pistons_connect_pipe = {};
+        std::array<std::atomic<float>, PIPE_COUNT> pipes_min_static_pressure_pa = {};
+        std::array<std::atomic<float>, PIPE_COUNT> pipes_max_static_pressure_pa = {};
     }
     out;
 };
 
 template<size_t W, size_t H>
-struct logger
+struct logger_s
 {
     size_t x = -1;
     size_t y = -1;
@@ -1814,34 +2060,36 @@ template<
     template<size_t> class PISTONS,
     template<size_t> class CAMS,
     template<size_t> class SPARKPLUGS>
-struct implements_engine: engine
+struct implements_s: engine_s
 {
-    static constexpr size_t WW = W / PIPE_COUNT;
+    std::string_view name = {};
     double lumped_parasitic_torque_n_m = {};
-    struct PISTONS<W> pistons = {};
-    struct CAMS<W> inlet_cam = {};
-    struct CAMS<W> outlet_cam = {};
-    struct SPARKPLUGS<W> sparkplugs = {};
-    std::array<struct flow<H, PISTON_Y>, W> flows = {};
-    struct injector injector = {};
-    struct limiter limiter = {};
-    struct throttle<THROTTLE_STEPS> throttle = {};
-    struct flywheel flywheel = {};
-    struct crankshaft crankshaft = {};
-    struct dc_filter dc = {};
-    struct gain_filter gain = {};
-    struct clamp_filter clamp = {};
-    struct fade_in_filter fade_in = {};
-    struct room room = {};
-    struct convolution_filter convolution = {};
-    struct gearbox<GEAR_COUNT> gearbox = {};
-    struct clutch clutch = {};
-    struct load load = {};
-    struct diags diags = {};
-    struct logger<W, H> logger = {};
-    std::array<struct pipe<WW, PIPE_CELLS, PIPE_SUBSTEPS>, PIPE_COUNT> pipes = {};
+    PISTONS<W> pistons = {};
+    CAMS<W> inlet_cam = {};
+    CAMS<W> outlet_cam = {};
+    SPARKPLUGS<W> sparkplugs = {};
+    std::array<flow_s<H, PISTON_Y>, W> flows = {};
+    injector_s injector = {};
+    limiter_s limiter = {};
+    throttle_s<THROTTLE_STEPS> throttle = {};
+    flywheel_s flywheel = {};
+    crankshaft_s crankshaft = {};
+    dc_filter_s dc = {};
+    gain_filter_s gain = {};
+    clamp_filter_s clamp = {};
+    fade_in_filter_s fade_in = {};
+    room_s room = {};
+    convolution_filter_s convolution = {};
+    gearbox_s<GEAR_COUNT> gearbox = {};
+    clutch_s clutch = {};
+    load_s load = {};
+    diags_s diags = {};
+    logger_s<W, H> logger = {};
+    std::array<pipe_s<W, PIPE_CELLS, PIPE_SUBSTEPS>, PIPE_COUNT> pipes = {};
+    std::array<piston_connect_s, W> piston_connects = {};
     std::vector<float> audio_signal = {};
-    struct mailbox<W, H> mailbox = {};
+    std::vector<float> audio_signal_front = {};
+    mailbox_s<W, H, PIPE_COUNT> mailbox = {};
     std::array<std::vector<float>, PIPE_COUNT> pipe_static_pressures_pa = {};
     std::mutex swap_mutex = {};
 
@@ -1945,15 +2193,29 @@ struct implements_engine: engine
         return false;
     }
 
+    void audio_swap()
+    {
+        if(swap_mutex.try_lock())
+        {
+            audio_signal_front = audio_signal;
+            swap_mutex.unlock();
+        }
+    }
+
     void update_pipe()
     {
+        for(auto& pipe: pipes)
+        {
+            pipe.inlets = 0;
+        }
         for(size_t x = 0; x < W; x++)
         {
-            const size_t i = x / WW;
-            const size_t j = x % WW;
-            pipes[i].in_velocity_m_per_s[j] = flows[x].nozzle_velocity_m_per_s[AUDIO_Y];
-            pipes[i].in_static_temperature_k[j] = flows[x].nozzle_static_temperature_k[AUDIO_Y];
-            pipes[i].in_static_density_kg_per_m3[j] = flows[x].nozzle_static_density_kg_per_m3[AUDIO_Y];
+            auto& pipe = pipes[piston_connects[x].pipe];
+            const size_t j = pipe.inlets++;
+            pipe.in_connect_m[j] = piston_connects[x].connect_m;
+            pipe.in_velocity_m_per_s[j] = flows[x].nozzle_velocity_m_per_s[AUDIO_Y];
+            pipe.in_static_temperature_k[j] = flows[x].nozzle_static_temperature_k[AUDIO_Y];
+            pipe.in_static_density_kg_per_m3[j] = flows[x].nozzle_static_density_kg_per_m3[AUDIO_Y];
         }
         for(auto& pipe: pipes)
         {
@@ -2109,8 +2371,16 @@ struct implements_engine: engine
             mailbox.out.pistons_pin_phi_r[x] = pistons.pin_phi_r[x];
             mailbox.out.pistons_crank_theta_r[x] = pistons.theta_r[x];
             mailbox.out.pistons_top_dead_center_m[x] = pistons.connecting_rod_length_m[x] + pistons.crank_throw_length_m[x] + pistons.head_compression_height_m[x];
+            mailbox.out.pistons_connect_m[x] = piston_connects[x].connect_m;
+            mailbox.out.pistons_connect_pipe[x] = piston_connects[x].pipe;
+        }
+        for(size_t i = 0; i < PIPE_COUNT; i++)
+        {
+            mailbox.out.pipes_min_static_pressure_pa[i] = pipes[i].min_static_pressure_pa;
+            mailbox.out.pipes_max_static_pressure_pa[i] = pipes[i].max_static_pressure_pa;
         }
         mailbox.out.swap_drops += swap_drops;
+        audio_swap();
     }
 
     void run(size_t steps) override
@@ -2155,6 +2425,7 @@ struct implements_engine: engine
     void                          disengage_load_brake                 ()                                     override { mailbox.in.load_brake_engaged = false;                     }
     void                          increment_gear                       ()                                     override { if(mailbox.in.gear < gearbox.last_gear) mailbox.in.gear++; }
     void                          decrement_gear                       ()                                     override { if(mailbox.in.gear != 0) mailbox.in.gear--;                }
+    std::string_view              get_name                             ()                               const override { return name;                                               }
     size_t                        get_width                            ()                               const override { return W;                                                  }
     size_t                        get_height                           ()                               const override { return H;                                                  }
     size_t                        get_source_y                         ()                               const override { return 0;                                                  }
@@ -2162,6 +2433,8 @@ struct implements_engine: engine
     size_t                        get_pipe_count                       ()                               const override { return PIPE_COUNT;                                         }
     size_t                        get_pipe_cells                       ()                               const override { return PIPE_CELLS;                                         }
     float                         get_pipe_length_m                    (const size_t pipe)              const override { return pipes[pipe].length_m;                               }
+    float                         get_pipe_min_static_pressure_pa      (const size_t pipe)              const override { return mailbox.out.pipes_min_static_pressure_pa[pipe];     }
+    float                         get_pipe_max_static_pressure_pa      (const size_t pipe)              const override { return mailbox.out.pipes_max_static_pressure_pa[pipe];     }
     size_t                        get_piston_y                         ()                               const override { return PISTON_Y;                                           }
     size_t                        get_audio_y                          ()                               const override { return AUDIO_Y;                                            }
     size_t                        get_throttle_y                       ()                               const override { return THROTTLE_Y;                                         }
@@ -2169,6 +2442,7 @@ struct implements_engine: engine
     size_t                        get_signal_count                     ()                               const override { return std::size(g_signal_names);                          }
     size_t                        get_max_gear                         ()                               const override { return GEAR_COUNT - 1;                                     }
     size_t                        get_gear                             ()                               const override { return mailbox.in.gear;                                    }
+    double                        get_throttle                         ()                               const override { return mailbox.in.throttle_open_ratio;                     }
     double                        get_load_angular_velocity_r_per_s    ()                               const override { return mailbox.out.load_angular_velocity_r_per_s;          }
     double                        get_engine_angular_velocity_r_per_s  ()                               const override { return mailbox.out.engine_angular_velocity_r_per_s;        }
     size_t                        get_swap_drops                       ()                               const override { return mailbox.out.swap_drops;                             }
@@ -2184,6 +2458,8 @@ struct implements_engine: engine
     double                        get_piston_top_dead_center           (const size_t x)                 const override { return mailbox.out.pistons_top_dead_center_m[x];           }
     double                        get_piston_pin_phi_r                 (const size_t x)                 const override { return mailbox.out.pistons_pin_phi_r[x];                   }
     double                        get_piston_crank_theta_r             (const size_t x)                 const override { return mailbox.out.pistons_crank_theta_r[x];               }
+    float                         get_piston_connect_m                 (const size_t x)                 const override { return mailbox.out.pistons_connect_m[x];                   }
+    size_t                        get_piston_connect_pipe              (const size_t x)                 const override { return mailbox.out.pistons_connect_pipe[x];                }
     double                        get_flywheel_mass_kg                 ()                               const override { return mailbox.out.flywheel_mass_kg;                       }
     double                        get_flywheel_radius_m                ()                               const override { return mailbox.out.flywheel_radius_m;                      }
     double                        get_flywheel_theta_r                 ()                               const override { return mailbox.out.flywheel_theta_r;                       }
@@ -2200,6 +2476,7 @@ struct implements_engine: engine
     const std::vector<double>&    get_static_pressure_signal_pa        ()                               const override { return get_signal(g_chamber_static_pressure_pa);           }
     const std::vector<double>&    get_volume_signal_m3                 ()                               const override { return get_signal(g_chamber_volume_m3);                    }
     const std::vector<float>&     get_audio_signal                     ()                               const override { return audio_signal;                                       }
+    const std::vector<float>&     get_audio_signal_front               ()                               const override { return audio_signal_front;                                 }
     const std::vector<float>&     get_pipe_pressure_signal             (const size_t pipe)              const override { return pipe_static_pressures_pa[pipe];                     }
     const std::vector<float>&     get_impulse_signal                   ()                               const override { return convolution.impulse;                                }
     std::tuple<float,float,float> get_room_dimensions_m                ()                               const override { return { room.dim.x, room.dim.y, room.dim.z };             }
@@ -2207,21 +2484,22 @@ struct implements_engine: engine
     std::tuple<float,float,float> get_impulse_position                 ()                               const override { return { room.imp.x, room.imp.y, room.imp.z };             }
 };
 
-struct trx450r: implements_engine<1, 9, 2, 4, 7, 200, 20, 1, 4, 6, inline_pistons, cams, sparkplugs>
+struct trx450r_s: implements_s<1, 9, 2, 4, 7, 300, 10, 1, 4, 6, inline_pistons_s, cams_s, sparkplugs_s>
 {
-    trx450r()
+    trx450r_s()
     {
+        this->name = "TRX450R";
         this->room.dim = { 9.19, 3.11, 9.08 };
-        this->room.imp = { 3.85, 0.21, 3.85 };
-        this->room.mic = { 3.01, 1.22, 3.12 };
+        this->room.imp = { 4.85, 0.21, 4.85 };
+        this->room.mic = { 4.41, 0.72, 4.42 };
         this->room.beta = 0.95;
         this->room.order = 256;
         this->room.impulse_size = 8192;
         this->gearbox.ratios = { 0.0, 2.3, 1.8, 1.4, 1.2, 0.95 };
         this->clutch.damping_coefficient_n_m_s = 0.6;
         this->lumped_parasitic_torque_n_m = 0.2;
-        this->limiter.max_angular_velocity_r_per_s = 800.0;
-        this->limiter.limit_time_s = 0.05;
+        this->limiter.max_angular_velocity_r_per_s = 700.0;
+        this->limiter.limit_time_s = 0.1;
         this->load.mass_kg = 100.0;
         this->load.radius_m = 0.15;
         this->load.rod_friction_n_m_s_per_r = 0.05;
@@ -2229,11 +2507,11 @@ struct trx450r: implements_engine<1, 9, 2, 4, 7, 200, 20, 1, 4, 6, inline_piston
         this->load.max_angular_velocity_r_per_s = 900.0;
         this->load.angular_velocity_r_per_s = 200.0;
         this->flywheel.angular_velocity_r_per_s = 200.0;
-        this->flywheel.mass_kg = 1.45;
-        this->flywheel.radius_m = 0.079;
+        this->flywheel.mass_kg = 1.95;
+        this->flywheel.radius_m = 0.099;
         this->crankshaft.mass_kg = 8.4;
         this->crankshaft.radius_m = 0.047;
-        this->pistons.friction_n_m_s2_per_r2.fill(0.00004);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00005);
         this->pistons.diameter_m.fill(0.0960);
         this->pistons.crank_throw_length_m.fill(0.03105);
         this->pistons.connecting_rod_length_m.fill(0.1150);
@@ -2250,12 +2528,12 @@ struct trx450r: implements_engine<1, 9, 2, 4, 7, 200, 20, 1, 4, 6, inline_piston
         flows[0].chamber_nozzle_flow_area_m2 = {
             0.00200,
             0.00150,
-            0.00030,
+            0.00050,
             0.00081,
             0.00105,
-            0.00150,
-            0.00175,
-            0.00180,
+            0.00350,
+            0.00450,
+            0.00550,
         };
         flows[0].chamber_volume_m3 = {
             9999.0,
@@ -2263,34 +2541,37 @@ struct trx450r: implements_engine<1, 9, 2, 4, 7, 200, 20, 1, 4, 6, inline_piston
             0.0001,
             0.0002,
             0.0000,
-            0.0001,
-            0.0004,
-            0.0001,
+            0.0005,
+            0.0005,
+            0.0005,
             9999.9,
         };
-        this->throttle.mapping.table = { 0.005, 0.05, 0.30, 1.00 };
-        pipes[0].piston_connect_m = { 0.0 };
-        pipes[0].length_m = 0.7;
+        this->throttle.mapping.table = { 0.002, 0.05, 0.30, 0.60 };
+        piston_connects = {{ { 0, 0.0f } }};
+        pipes[0].length_m = 0.6;
+        pipes[0].min_static_pressure_pa = 105000.0f;
+        pipes[0].max_static_pressure_pa = 160000.0f;
         this->dc.set_cutoff_frequency(5.0);
-        this->gain.ratio = 0.0001;
+        this->gain.ratio = 0.0005;
     }
 };
 
-struct i3_1500cc: implements_engine<3, 9, 2, 4, 7, 256, 7, 1, 4, 7, inline_pistons, vtec_cams, sparkplugs>
+struct i3_1500cc_s: implements_s<3, 9, 2, 4, 7, 300, 7, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s>
 {
-    i3_1500cc()
+    i3_1500cc_s()
     {
+        this->name = "I3 1500cc";
         this->room.dim = { 4.99, 2.81, 4.98 };
-        this->room.imp = { 3.51, 0.41, 3.31 };
-        this->room.mic = { 3.81, 0.48, 3.62 };
+        this->room.imp = { 2.51, 0.31, 2.31 };
+        this->room.mic = { 2.81, 0.78, 2.62 };
         this->room.beta = 0.95;
         this->room.order = 256;
         this->room.impulse_size = 16384;
         this->gearbox.ratios = { 0.0, 3.50, 2.45, 1.80, 1.35, 1.00, 0.75 };
         this->clutch.damping_coefficient_n_m_s = 2.4;
-        this->lumped_parasitic_torque_n_m = 4.0;
-        this->limiter.max_angular_velocity_r_per_s = 1000.0;
-        this->limiter.limit_time_s = 0.1;
+        this->lumped_parasitic_torque_n_m = 2.0;
+        this->limiter.max_angular_velocity_r_per_s = 900.0;
+        this->limiter.limit_time_s = 0.05;
         this->load.mass_kg = 400.0;
         this->load.radius_m = 0.24;
         this->load.rod_friction_n_m_s_per_r = 0.15;
@@ -2298,7 +2579,7 @@ struct i3_1500cc: implements_engine<3, 9, 2, 4, 7, 256, 7, 1, 4, 7, inline_pisto
         this->load.max_angular_velocity_r_per_s = 700.0;
         this->flywheel.mass_kg = 4.5;
         this->flywheel.radius_m = 0.105;
-        this->flywheel.angular_velocity_r_per_s = 90.0;
+        this->flywheel.angular_velocity_r_per_s = 400.0;
         this->load.angular_velocity_r_per_s = 100.0;
         this->crankshaft.mass_kg = 12.0;
         this->crankshaft.radius_m = 0.075;
@@ -2308,18 +2589,12 @@ struct i3_1500cc: implements_engine<3, 9, 2, 4, 7, 256, 7, 1, 4, 7, inline_pisto
         this->pistons.connecting_rod_mass_kg.fill(0.300);
         this->pistons.head_clearance_height_m.fill(0.008);
         this->pistons.head_mass_density_kg_per_m3.fill(2700.0);
-        this->pistons.friction_n_m_s2_per_r2.fill(0.00001);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00005);
         this->pistons.head_compression_height_m.fill(0.020);
         this->inlet_cam.ramp_theta_r.fill(g_pi_r * 0.95);
-        this->inlet_cam.ramp_boost_ratio = 1.0;
-        this->inlet_cam.gain_boost_ratio = 1.3;
-        this->inlet_cam.engage_angular_velocity_r_per_s = 600.0;
         this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.90);
-        this->outlet_cam.ramp_boost_ratio = 1.05;
-        this->outlet_cam.gain_boost_ratio = 1.3;
-        this->outlet_cam.engage_angular_velocity_r_per_s = 600.0;
         double theta0_r = 0.0;
-        for(size_t i = 0; i < get_width(); i++)
+        for(const size_t i: { 0, 2, 1 })
         {
             this->pistons.theta0_r[i] = theta0_r;
             this->inlet_cam.engage_theta_r[i]  = theta0_r + g_otto_intake_cycle_r - 0.75;
@@ -2333,7 +2608,7 @@ struct i3_1500cc: implements_engine<3, 9, 2, 4, 7, 256, 7, 1, 4, 7, inline_pisto
             flow.chamber_nozzle_flow_area_m2 = {
                 0.005,
                 0.004,
-                0.001,
+                0.0003,
                 0.0035,
                 0.0025,
                 0.004,
@@ -2344,22 +2619,174 @@ struct i3_1500cc: implements_engine<3, 9, 2, 4, 7, 256, 7, 1, 4, 7, inline_pisto
         flows[0].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0010, 0.000, 0.0016, 0.001, 0.002, 9999.0, };
         flows[1].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0013, 0.000, 0.0013, 0.001, 0.002, 9999.0, };
         flows[2].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0016, 0.000, 0.0010, 0.001, 0.002, 9999.0, };
-        this->throttle.mapping.table = { 0.00001, 0.02, 0.1, 1.0 };
-        pipes[0].piston_connect_m = { 0.00, 0.22, 0.1, };
+        this->throttle.mapping.table = { 0.002, 0.02, 0.08, 1.0 };
+        piston_connects = {{ { 0, 0.00f }, { 0, 0.08f }, { 0, 0.19f } }};
         pipes[0].length_m = 1.1;
+        pipes[0].min_static_pressure_pa = 105000.0f;
+        pipes[0].max_static_pressure_pa = 170000.0f;
         this->dc.set_cutoff_frequency(10.0);
         this->gain.ratio = 0.0001;
     }
 };
 
-struct i8_2400cc: implements_engine<8, 9, 2, 4, 5, 400, 5, 2, 4, 9, inline_pistons, cams, sparkplugs>
+struct i4_2000cc_s: implements_s<4, 9, 2, 4, 7, 300, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s>
 {
-    i8_2400cc()
+    i4_2000cc_s()
     {
+        this->name = "I4 2000cc";
+        this->room.dim = { 6.99, 2.91, 6.98 };
+        this->room.imp = { 4.51, 0.31, 4.31 };
+        this->room.mic = { 3.21, 1.22, 3.12 };
+        this->room.beta = 0.95;
+        this->room.order = 256;
+        this->room.impulse_size = 16384;
+        this->gearbox.ratios = { 0.0, 3.27, 2.13, 1.52, 1.15, 0.92, 0.74 };
+        this->clutch.damping_coefficient_n_m_s = 2.6;
+        this->lumped_parasitic_torque_n_m = 2.0;
+        this->limiter.max_angular_velocity_r_per_s = 900.0;
+        this->limiter.limit_time_s = 0.05;
+        this->load.mass_kg = 400.0;
+        this->load.radius_m = 0.24;
+        this->load.rod_friction_n_m_s_per_r = 0.15;
+        this->load.brake_friction_n_m_s_per_r = 3.6;
+        this->load.max_angular_velocity_r_per_s = 1000.0;
+        this->load.angular_velocity_r_per_s = 100.0;
+        this->flywheel.mass_kg = 5.5;
+        this->flywheel.radius_m = 0.115;
+        this->flywheel.angular_velocity_r_per_s = 300.0;
+        this->crankshaft.mass_kg = 16.0;
+        this->crankshaft.radius_m = 0.075;
+        this->pistons.diameter_m.fill(0.0860);
+        this->pistons.crank_throw_length_m.fill(0.0430);
+        this->pistons.connecting_rod_length_m.fill(0.1390);
+        this->pistons.connecting_rod_mass_kg.fill(0.400);
+        this->pistons.head_mass_density_kg_per_m3.fill(2700.0);
+        this->pistons.head_compression_height_m.fill(0.015);
+        this->pistons.head_clearance_height_m.fill(0.0086);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00004);
+        this->inlet_cam.ramp_theta_r.fill(g_pi_r * 0.95);
+        this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.90);
+        double theta0_r = 0.0;
+        for(const size_t i: { 0, 2, 3, 1 })
+        {
+            this->pistons.theta0_r[i] = theta0_r;
+            this->inlet_cam.engage_theta_r[i]  = theta0_r + g_otto_intake_cycle_r - 0.75;
+            this->sparkplugs.engage_theta_r[i] = theta0_r + g_otto_combustion_cycle_r - 0.2;
+            this->outlet_cam.engage_theta_r[i] = theta0_r + g_otto_exhaust_cycle_r - 0.48;
+            theta0_r += g_otto_cycle_r / get_width();
+        }
+        for(auto& flow: this->flows)
+        {
+            flow.chamber_nozzle_open_ratio.fill(1.0);
+            flow.chamber_nozzle_flow_area_m2 = {
+                0.0050,
+                0.0040,
+                0.0005,
+                0.0035,
+                0.0025,
+                0.0040,
+                0.0050,
+                0.0055,
+            };
+        }
+        flows[0].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0013, 0.000, 0.0010, 0.001, 0.0015, 9999.0 };
+        flows[1].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0011, 0.000, 0.0012, 0.001, 0.0015, 9999.0 };
+        flows[2].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0011, 0.000, 0.0013, 0.001, 0.0015, 9999.0 };
+        flows[3].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0013, 0.000, 0.0011, 0.001, 0.0015, 9999.0 };
+        this->throttle.mapping.table = { 0.0011, 0.02, 0.08, 1.0 };
+        piston_connects = {{ { 0, 0.00f }, { 0, 0.05f }, { 0, 0.11f }, { 0, 0.16f } }};
+        pipes[0].length_m = 1.51;
+        pipes[0].min_static_pressure_pa = 105000.0f;
+        pipes[0].max_static_pressure_pa = 170000.0f;
+        this->dc.set_cutoff_frequency(8.0);
+        this->gain.ratio = 0.000075;
+    }
+};
+
+struct i5_2400cc_s: implements_s<5, 9, 2, 4, 7, 300, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s>
+{
+    i5_2400cc_s()
+    {
+        this->name = "I5 2400cc";
+        this->room.dim = { 6.99, 2.91, 6.98 };
+        this->room.imp = { 4.51, 0.31, 4.31 };
+        this->room.mic = { 3.21, 1.22, 3.12 };
+        this->room.beta = 0.95;
+        this->room.order = 256;
+        this->room.impulse_size = 16384;
+        this->gearbox.ratios = { 0.0, 3.50, 2.20, 1.55, 1.18, 0.94, 0.76 };
+        this->clutch.damping_coefficient_n_m_s = 3.0;
+        this->lumped_parasitic_torque_n_m = 2.0;
+        this->limiter.max_angular_velocity_r_per_s = 850.0;
+        this->limiter.limit_time_s = 0.05;
+        this->load.mass_kg = 450.0;
+        this->load.radius_m = 0.24;
+        this->load.rod_friction_n_m_s_per_r = 0.15;
+        this->load.brake_friction_n_m_s_per_r = 4.0;
+        this->load.max_angular_velocity_r_per_s = 1000.0;
+        this->load.angular_velocity_r_per_s = 100.0;
+        this->flywheel.mass_kg = 6.5;
+        this->flywheel.radius_m = 0.120;
+        this->flywheel.angular_velocity_r_per_s = 300.0;
+        this->crankshaft.mass_kg = 20.0;
+        this->crankshaft.radius_m = 0.075;
+        this->pistons.diameter_m.fill(0.0790);
+        this->pistons.crank_throw_length_m.fill(0.0490);
+        this->pistons.connecting_rod_length_m.fill(0.1600);
+        this->pistons.connecting_rod_mass_kg.fill(0.400);
+        this->pistons.head_mass_density_kg_per_m3.fill(2700.0);
+        this->pistons.head_compression_height_m.fill(0.015);
+        this->pistons.head_clearance_height_m.fill(0.0118);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00004);
+        this->inlet_cam.ramp_theta_r.fill(g_pi_r * 0.95);
+        this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.90);
+        double theta0_r = 0.0;
+        for(const size_t i: { 0, 1, 3, 4, 2 })
+        {
+            this->pistons.theta0_r[i] = theta0_r;
+            this->inlet_cam.engage_theta_r[i]  = theta0_r + g_otto_intake_cycle_r - 0.75;
+            this->sparkplugs.engage_theta_r[i] = theta0_r + g_otto_combustion_cycle_r - 0.2;
+            this->outlet_cam.engage_theta_r[i] = theta0_r + g_otto_exhaust_cycle_r - 0.48;
+            theta0_r += g_otto_cycle_r / get_width();
+        }
+        for(auto& flow: this->flows)
+        {
+            flow.chamber_nozzle_open_ratio.fill(1.0);
+            flow.chamber_nozzle_flow_area_m2 = {
+                0.0050,
+                0.0040,
+                0.0005,
+                0.0035,
+                0.0025,
+                0.0040,
+                0.0050,
+                0.0055,
+            };
+        }
+        flows[0].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0013, 0.000, 0.0010, 0.001, 0.0015, 9999.0 };
+        flows[1].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0011, 0.000, 0.0012, 0.001, 0.0015, 9999.0 };
+        flows[2].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0012, 0.000, 0.0014, 0.001, 0.0015, 9999.0 };
+        flows[3].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0010, 0.000, 0.0011, 0.001, 0.0015, 9999.0 };
+        flows[4].chamber_volume_m3 = { 9999.0, 0.001, 0.001, 0.0014, 0.000, 0.0013, 0.001, 0.0015, 9999.0 };
+        this->throttle.mapping.table = { 0.0011, 0.02, 0.08, 1.0 };
+        piston_connects = {{ { 0, 0.00f }, { 0, 0.06f }, { 0, 0.11f }, { 0, 0.18f }, { 0, 0.23f } }};
+        pipes[0].length_m = 2.1;
+        pipes[0].min_static_pressure_pa = 105000.0f;
+        pipes[0].max_static_pressure_pa = 170000.0f;
+        this->dc.set_cutoff_frequency(8.0);
+        this->gain.ratio = 0.00008;
+    }
+};
+
+struct i8_2400cc_s: implements_s<8, 9, 2, 4, 7, 100, 9, 2, 4, 9, inline_pistons_s, cams_s, sparkplugs_s>
+{
+    i8_2400cc_s()
+    {
+        this->name = "I8 2400cc";
         this->room.dim = { 9.59, 2.51, 9.58 };
-        this->room.imp = { 3.51, 0.12, 3.31 };
-        this->room.mic = { 5.21, 0.74, 5.42 };
-        this->room.beta = 0.94;
+        this->room.imp = { 3.51, 0.32, 3.31 };
+        this->room.mic = { 5.21, 1.74, 4.42 };
+        this->room.beta = 0.95;
         this->room.order = 256;
         this->room.impulse_size = 16384;
         this->gearbox.ratios = { 0.0, 3.20, 2.35, 1.85, 1.50, 1.25, 1.08, 0.94, 0.84 };
@@ -2370,7 +2797,7 @@ struct i8_2400cc: implements_engine<8, 9, 2, 4, 5, 400, 5, 2, 4, 9, inline_pisto
         this->load.mass_kg = 200.0;
         this->load.radius_m = 0.2;
         this->load.rod_friction_n_m_s_per_r = 0.1;
-        this->load.brake_friction_n_m_s_per_r = 2.5;
+        this->load.brake_friction_n_m_s_per_r = 4.8;
         this->load.max_angular_velocity_r_per_s = 2500.0;
         this->flywheel.mass_kg = 10.5;
         this->flywheel.radius_m = 0.15;
@@ -2385,11 +2812,11 @@ struct i8_2400cc: implements_engine<8, 9, 2, 4, 5, 400, 5, 2, 4, 9, inline_pisto
         this->pistons.head_mass_density_kg_per_m3.fill(7800.0);
         this->pistons.head_compression_height_m.fill(0.012);
         this->pistons.head_clearance_height_m.fill(0.004);
-        this->pistons.friction_n_m_s2_per_r2.fill(0.0000035);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.000005);
         this->inlet_cam.ramp_theta_r.fill(g_pi_r * 1.0);
         this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.85);
         double theta0_r = 0.0;
-        for(size_t i = 0; i < get_width(); i++)
+        for(const size_t i: { 0, 7, 2, 5, 6, 1, 4, 3 })
         {
             this->pistons.theta0_r[i] = theta0_r;
             this->inlet_cam.engage_theta_r[i]  = theta0_r + g_otto_intake_cycle_r - 0.8;
@@ -2411,40 +2838,66 @@ struct i8_2400cc: implements_engine<8, 9, 2, 4, 5, 400, 5, 2, 4, 9, inline_pisto
                 0.00350,
             };
         }
-        this->flows[0].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.001105, 0.0000, 0.000665, 0.0005, 0.0003, 9999.0 };
-        this->flows[1].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.001042, 0.0000, 0.000728, 0.0005, 0.0003, 9999.0 };
-        this->flows[2].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000980, 0.0000, 0.000891, 0.0005, 0.0003, 9999.0 };
-        this->flows[3].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000917, 0.0000, 0.000954, 0.0005, 0.0003, 9999.0 };
-        this->flows[4].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000854, 0.0000, 0.001017, 0.0005, 0.0003, 9999.0 };
-        this->flows[5].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000791, 0.0000, 0.001180, 0.0005, 0.0003, 9999.0 };
-        this->flows[6].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000628, 0.0000, 0.001242, 0.0005, 0.0003, 9999.0 };
-        this->flows[7].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000565, 0.0000, 0.001305, 0.0005, 0.0003, 9999.0 };
+        this->flows[0].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.001105, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[1].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.001042, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[2].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000980, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[3].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000917, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[4].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000854, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[5].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000791, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[6].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000628, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
+        this->flows[7].chamber_volume_m3 = { 9999.0, 0.0005, 0.0005, 0.000565, 0.0000, 0.001, 0.0007, 0.0003, 9999.0 };
         this->throttle.mapping.table = { 0.001, 0.01, 0.05, 0.20 };
-        pipes[0].piston_connect_m = { 0.0, 0.0, 0.0, 0.0, };
-        pipes[1].piston_connect_m = { 0.0, 0.0, 0.0, 0.0, };
+        piston_connects = {{
+            { 0, 0.00f }, { 1, 0.00f }, { 0, 0.00f }, { 1, 0.00f },
+            { 1, 0.00f }, { 1, 0.00f }, { 0, 0.00f }, { 1, 0.00f },
+        }};
         for(auto& pipe: this->pipes)
         {
-            pipe.length_m = 2.2;
+            pipe.length_m = 0.28;
+            pipe.min_static_pressure_pa = 110000.0f;
+            pipe.max_static_pressure_pa = 165000.0f;
         }
         this->dc.set_cutoff_frequency(5.0);
-        this->gain.ratio = 0.00003;
+        this->gain.ratio = 0.0001;
     }
 };
 
-std::unique_ptr<engine> new_engine(const type type)
+template<typename T>
+struct produces_s final: T
 {
-    std::unique_ptr<engine> engine;
+    producer_s producer = { this };
+
+    const std::vector<float>& consume(const size_t frames) override
+    {
+        return producer.consume(frames);
+    }
+
+    const std::vector<size_t>& get_buffer_size_history() override
+    {
+        return producer.get_history();
+    }
+};
+
+std::unique_ptr<engine_s> new_engine(const type_e type)
+{
+    std::unique_ptr<engine_s> engine;
     switch(type)
     {
     default:
-    case type::trx450r:
-        engine = std::make_unique<ensim::trx450r>();
+    case type_e::trx450r:
+        engine = std::make_unique<produces_s<trx450r_s>>();
         break;
-    case type::i3_1500cc:
-        engine = std::make_unique<ensim::i3_1500cc>();
+    case type_e::i3_1500cc:
+        engine = std::make_unique<produces_s<i3_1500cc_s>>();
         break;
-    case type::i8_2400cc:
-        engine = std::make_unique<ensim::i8_2400cc>();
+    case type_e::i4_2000cc:
+        engine = std::make_unique<produces_s<i4_2000cc_s>>();
+        break;
+    case type_e::i5_2400cc:
+        engine = std::make_unique<produces_s<i5_2400cc_s>>();
+        break;
+    case type_e::i8_2400cc:
+        engine = std::make_unique<produces_s<i8_2400cc_s>>();
         break;
     }
     engine->reset();

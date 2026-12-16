@@ -7,14 +7,17 @@
 #include <tuple>
 #include <string_view>
 
-namespace ensim {
+namespace ensim_n {
 
 constexpr size_t g_sample_rate_hz = 48000;
 
-struct engine // All member functions are thread safe
+struct engine_s
 {
     virtual void run(size_t steps) = 0;
     virtual void reset() = 0;
+    virtual const std::vector<float>& consume(const size_t frames) = 0;
+    virtual const std::vector<size_t>& get_buffer_size_history() = 0;
+    virtual std::string_view get_name() const = 0;
     virtual size_t get_width() const = 0;
     virtual size_t get_height() const = 0;
     virtual size_t get_source_y() const = 0;
@@ -22,6 +25,8 @@ struct engine // All member functions are thread safe
     virtual size_t get_pipe_count() const = 0;
     virtual size_t get_pipe_cells() const = 0;
     virtual float get_pipe_length_m(const size_t pipe) const = 0;
+    virtual float get_pipe_min_static_pressure_pa(const size_t pipe) const = 0;
+    virtual float get_pipe_max_static_pressure_pa(const size_t pipe) const = 0;
     virtual size_t get_piston_y() const = 0;
     virtual size_t get_audio_y() const = 0;
     virtual size_t get_throttle_y() const = 0;
@@ -38,6 +43,7 @@ struct engine // All member functions are thread safe
     virtual double get_chamber_volume_m3(const size_t x, const size_t y) const = 0;
     virtual bool get_panic(const size_t x, const size_t y) const = 0;
     virtual size_t get_gear() const = 0;
+    virtual double get_throttle() const = 0;
     virtual size_t get_swap_drops() const = 0;
     virtual double get_piston_head_radius_m(const size_t x) const = 0;
     virtual double get_piston_head_height_m(const size_t x) const = 0;
@@ -47,6 +53,8 @@ struct engine // All member functions are thread safe
     virtual double get_piston_top_dead_center(const size_t x) const = 0;
     virtual double get_piston_pin_phi_r(const size_t x) const = 0;
     virtual double get_piston_crank_theta_r(const size_t x) const = 0;
+    virtual float get_piston_connect_m(const size_t x) const = 0;
+    virtual size_t get_piston_connect_pipe(const size_t x) const = 0;
     virtual double get_flywheel_mass_kg() const = 0;
     virtual double get_flywheel_radius_m() const = 0;
     virtual double get_flywheel_theta_r() const = 0;
@@ -63,6 +71,7 @@ struct engine // All member functions are thread safe
     virtual const std::vector<double>& get_static_pressure_signal_pa() const = 0;
     virtual const std::vector<double>& get_volume_signal_m3() const = 0;
     virtual const std::vector<float>& get_audio_signal() const = 0;
+    virtual const std::vector<float>& get_audio_signal_front() const = 0;
     virtual const std::vector<float>& get_pipe_pressure_signal(const size_t pipe) const = 0;
     virtual const std::vector<float>& get_impulse_signal() const = 0;
     virtual void set_throttle(const double open_ratio) = 0;
@@ -78,20 +87,18 @@ struct engine // All member functions are thread safe
     virtual void set_swap_lock_on() = 0;
     virtual void set_swap_lock_off() = 0;
 
-    virtual ~engine() = default;
+    virtual ~engine_s() = default;
 };
 
-enum class type : size_t
+enum class type_e : size_t
 {
     trx450r,
     i3_1500cc,
+    i4_2000cc,
+    i5_2400cc,
     i8_2400cc,
 };
 
-std::unique_ptr<engine> new_engine(const type);
-void attach(ensim::engine*);
-const std::vector<float>& consume(const size_t frames);
-const std::vector<size_t>& get_buffer_size_history();
-void kill();
+std::unique_ptr<engine_s> new_engine(const type_e);
 
 }
