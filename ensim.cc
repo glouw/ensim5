@@ -2155,22 +2155,18 @@ struct ring_s
 {
     static_assert((N & (N - 1)) == 0);
     std::array<T, N> self = {};
-    size_t head = 0;
-    size_t tail = 0;
+    std::atomic<size_t> head = 0;
+    std::atomic<size_t> tail = 0;
 
     size_t size() const
     {
         return tail - head;
     }
 
-    size_t capacity() const
-    {
-        return N;
-    }
-
     void push_back(const T& value)
     {
-        self[tail++ % N] = value;
+        self[tail % N] = value;
+        tail++;
         head += size() > N;
     }
 
@@ -2197,7 +2193,6 @@ struct producer_s
     std::vector<size_t> snapshot = {};
     std::vector<float> ready = {};
     float last = 0.0f;
-    std::mutex queue_mutex = {};
     std::mutex history_mutex = {};
     std::atomic<bool> done = false;
     std::thread thread = {};
@@ -2211,9 +2206,9 @@ struct producer_s
 
     ~producer_s()
     {
+        done = true;
         if(thread.joinable())
         {
-            done = true;
             thread.join();
         }
     }
@@ -2224,7 +2219,6 @@ struct producer_s
         {
             thread = std::thread(&producer_s::run, this);
         }
-        std::lock_guard lock1(queue_mutex);
         ready.clear();
         for(size_t i = 0; i < samples; i++)
         {
@@ -2235,33 +2229,28 @@ struct producer_s
             }
             ready.push_back(last);
         }
-        std::lock_guard lock2(history_mutex);
-        history.push_back(queue.size());
+        if(history_mutex.try_lock())
+        {
+            history.push_back(queue.size());
+            history_mutex.unlock();
+        }
         return ready;
-    }
-
-    bool must_produce()
-    {
-        std::lock_guard lock(queue_mutex);
-        return queue.size() + block_size < queue.capacity();
     }
 
     bool produce()
     {
-        if(must_produce())
+        if(queue.size() + block_size >= queue_size)
         {
-            engine->run(block_size);
-            const std::vector<float>& slice = engine->get_audio_signal();
-            std::lock_guard lock2(queue_mutex);
-            for(float value: slice)
-            {
-                queue.push_back(value);
-            }
-            std::lock_guard lock3(history_mutex);
-            history.push_back(queue.size());
-            return true;
+            return false;
         }
-        return false;
+        engine->run(block_size);
+        for(float value: engine->get_audio_signal())
+        {
+            queue.push_back(value);
+        }
+        std::lock_guard lock(history_mutex);
+        history.push_back(queue.size());
+        return true;
     }
 
     void run()
@@ -2270,15 +2259,14 @@ struct producer_s
         {
             if(not produce())
             {
-                const auto delay = std::chrono::microseconds(poll_us);
-                std::this_thread::sleep_for(delay);
+                std::this_thread::sleep_for(std::chrono::microseconds(poll_us));
             }
         }
     }
 
     const std::vector<size_t>& get_history()
     {
-        std::lock_guard lock1(history_mutex);
+        std::lock_guard lock(history_mutex);
         snapshot.clear();
         for(size_t i = 0; i < history.size(); i++)
         {
