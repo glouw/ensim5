@@ -1,9 +1,10 @@
 #include "ensim.hh"
 
-#include <chrono>
+#include <algorithm>
 #include <functional>
 #include <iomanip>
 #include <iostream>
+#include <map>
 #include <memory>
 #include <atomic>
 #include <mutex>
@@ -276,6 +277,7 @@ struct widgets_s
     static constexpr size_t tachometer_ticks = 10;
     std::vector<std::unique_ptr<widget_s>> self = {};
     ensim_n::engine_s* engine = {};
+    std::map<ensim_n::engine_s*, float> budgets = {};
 
     auto begin()
     {
@@ -297,9 +299,22 @@ struct widgets_s
         return self.end();
     }
 
+    float measure_budget(ensim_n::engine_s* engine)
+    {
+        const size_t samples = ensim_n::g_sample_rate_hz / 100;
+        const double t0_s = GetTime();
+        engine->run(samples);
+        const double t1_s = GetTime();
+        return (t1_s - t0_s) * ensim_n::g_sample_rate_hz / samples;
+    }
+
     void set(ensim_n::engine_s* engine)
     {
         this->engine = engine;
+        if(not budgets.contains(engine))
+        {
+            budgets[engine] = measure_budget(engine);
+        }
         regen();
     }
 
@@ -332,6 +347,24 @@ struct widgets_s
             },
             engine->get_max_gear()
         );
+        std::unique_ptr<widget_s> budget = std::make_unique<tachometer_s>(
+            [this]()-> auto {
+                return 100.0f * budgets.at(engine);
+            },
+            []()-> auto {
+                return 100.0f;
+            },
+            5
+        );
+        std::unique_ptr<widget_s> throttle = std::make_unique<tachometer_s>(
+            [this]()-> auto {
+                return 100.0f * engine->get_throttle_open_ratio();
+            },
+            []()-> auto {
+                return 100.0f;
+            },
+            5
+        );
         const float margin_p = 4.0f * g_margin_p;
         const float w_p = hud_gauge_width_p;
         engine_angular_velocity->place(
@@ -353,9 +386,25 @@ struct widgets_s
             gear_w_p,
             gear_w_p
         );
+        const float budget_w_p = gear_w_p;
+        budget->place(
+            g_xmid_p - budget_w_p / 2.0f,
+            g_yres_p - gear_w_p - budget_w_p - 3.0f * g_margin_p,
+            budget_w_p,
+            budget_w_p
+        );
         self.push_back(std::move(engine_angular_velocity));
         self.push_back(std::move(load_angular_velocity));
         self.push_back(std::move(gear));
+        const float throttle_w_p = gear_w_p;
+        throttle->place(
+            g_xmid_p - margin_p - w_p - g_margin_p - throttle_w_p,
+            g_yres_p - throttle_w_p,
+            throttle_w_p,
+            throttle_w_p
+        );
+        self.push_back(std::move(budget));
+        self.push_back(std::move(throttle));
     }
 
     void regen_right_sidebar()
@@ -370,7 +419,7 @@ struct widgets_s
                     [this, i](auto)-> auto& {
                         return engine->get_signal(i);
                     },
-                    signal_samples,
+                    -1,
                     1,
                     false
                 )
@@ -535,7 +584,7 @@ struct part_s
     bool panicking = false;
     size_t panicks = 0;
     Vector3 origin = {};
-    std::optional<link_s> connection = std::nullopt;
+    std::vector<link_s> connections = {};
 
     part_s(const float x, const float z)
         : x(x * g_grid_step_size)
@@ -586,9 +635,9 @@ struct part_s
 
     void draw_link() const
     {
-        if(connection)
+        for(const auto& connection: connections)
         {
-            connection->draw();
+            connection.draw();
         }
     }
 };
@@ -614,7 +663,7 @@ struct port_s: part_s
             shapes[0].figure.model.transform = MatrixTranslate(0.0f, -0.5f * depth_m, 0.0f) * MatrixRotateX(g_rot90_r);
             if(link_to)
             {
-                connection = { origin + Vector3(0.0f, radius_m, 0.5f * (g_grid_step_size + depth_m)), *link_to, link_color };
+                connections.push_back({ origin + Vector3(0.0f, radius_m, 0.5f * (g_grid_step_size + depth_m)), *link_to, link_color });
             }
         }
 
@@ -819,6 +868,7 @@ struct pipe_s: part_s
         const float y,
         const float z,
         const float length_m,
+        const float mic_position_m,
         const size_t cells,
         const signal_u<std::vector<float>> get_pipe_pressure,
         const float min_pressure_pa,
@@ -839,7 +889,7 @@ struct pipe_s: part_s
                 shapes[i].figure.load(GenMeshCylinder(radius_m, cell_height_m, g_mesh_slices));
                 shapes[i].figure.model.transform = MatrixRotateZ(g_rot90_r) * MatrixTranslate(i * cell_height_m, yy, 0.0f);
             }
-            connection = { calc_cell_point(cells - 1, cell_height_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] };
+            connections.push_back({ calc_connect_point(mic_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
         }
 
     void update() override
@@ -989,6 +1039,7 @@ struct parts_s
                 y,
                 pipe_z,
                 engine->get_pipe_length_m(y),
+                engine->get_pipe_mic_position_m(y),
                 engine->get_pipe_cells(),
                 [this](auto signal)-> const std::vector<float>& {
                     return this->engine->get_pipe_pressure_signal(signal);
@@ -1170,7 +1221,7 @@ struct window_s
     ensim_n::engine_s* engine = {};
     look_s look = {};
     float throttle_ratio = 0.0f;
-    size_t selected = 2;
+    size_t selected = 0;
 
     window_s()
     {
@@ -1347,7 +1398,6 @@ struct window_s
 
     void loop(widgets_s& widgets, parts_s& parts, const engines_u engines)
     {
-        selected = engines.size() - 1;
         set(widgets, parts, engines[selected].get());
         while(not done())
         {
@@ -1376,18 +1426,22 @@ struct window_s
 };
 }
 
-int main()
+int main(int argc, char**)
 {
-    const std::unique_ptr<ensim_n::engine_s> engines[] = {
-        ensim_n::new_engine(ensim_n::type_e::trx450r),
-        ensim_n::new_engine(ensim_n::type_e::i3_1500cc),
-        ensim_n::new_engine(ensim_n::type_e::i5_2400cc),
-        ensim_n::new_engine(ensim_n::type_e::i8_2400cc),
-        ensim_n::new_engine(ensim_n::type_e::i4_2000cc),
-    };
-    gui_n::window_s window;
-    gui_n::widgets_s widgets;
-    gui_n::audio_s audio;
-    gui_n::parts_s parts;
-    window.loop(widgets, parts, engines);
+    if(argc == 2)
+    {
+        auto engine = ensim_n::new_engine(ensim_n::type_e::i4_2000cc);
+        engine->run(ensim_n::g_sample_rate_hz);
+    }
+    else
+    {
+        const std::unique_ptr<ensim_n::engine_s> engines[] = {
+            ensim_n::new_engine(ensim_n::type_e::i4_2000cc),
+        };
+        gui_n::window_s window;
+        gui_n::widgets_s widgets;
+        gui_n::audio_s audio;
+        gui_n::parts_s parts;
+        window.loop(widgets, parts, engines);
+    }
 }

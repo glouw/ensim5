@@ -25,6 +25,7 @@ struct engine_s
     virtual size_t get_pipe_count() const = 0;
     virtual size_t get_pipe_cells() const = 0;
     virtual float get_pipe_length_m(const size_t pipe) const = 0;
+    virtual float get_pipe_mic_position_m(const size_t pipe) const = 0;
     virtual float get_pipe_min_static_pressure_pa(const size_t pipe) const = 0;
     virtual float get_pipe_max_static_pressure_pa(const size_t pipe) const = 0;
     virtual size_t get_piston_y() const = 0;
@@ -44,6 +45,7 @@ struct engine_s
     virtual bool get_panic(const size_t x, const size_t y) const = 0;
     virtual size_t get_gear() const = 0;
     virtual double get_throttle() const = 0;
+    virtual double get_throttle_open_ratio() const = 0;
     virtual size_t get_swap_drops() const = 0;
     virtual double get_piston_head_radius_m(const size_t x) const = 0;
     virtual double get_piston_head_height_m(const size_t x) const = 0;
@@ -92,11 +94,7 @@ struct engine_s
 
 enum class type_e : size_t
 {
-    trx450r,
-    i3_1500cc,
     i4_2000cc,
-    i5_2400cc,
-    i8_2400cc,
 };
 
 std::unique_ptr<engine_s> new_engine(const type_e);
