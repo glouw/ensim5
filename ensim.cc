@@ -304,7 +304,7 @@ struct flow_s
             const double Mr0 = Ma - 0.5 * dM;
             const double Mr1 = 0.5 * Ma * Ma / dM;
             const double Mr = Ma > dM ? Mr0 : Mr1;
-            nozzle_mach[i] = mute * direction * clamper(Mr, 0.0, 1.0);
+            nozzle_mach[i] = mute * direction * Mr;
             nozzle_direction[i] = direction;
         }
     }
@@ -1549,7 +1549,10 @@ struct pipe_base_s
     static constexpr float gamma_f = g_gamma;
     static constexpr float ambient_density_kg_per_m3_f = g_ambient_density_kg_per_m3;
     float length_m = 0.0f;
-    float mic_position_m = 0.0f;
+    float mic1_position_m = 0.0f;
+    float mic1_gain_ratio = 0.0f;
+    float mic2_position_m = 0.0f;
+    float mic2_gain_ratio = 0.0f;
     float min_static_pressure_pa = 0.0f;
     float max_static_pressure_pa = 0.0f;
 
@@ -1700,15 +1703,23 @@ struct pipe_base_s
      *
      * i = Z * mic_position_m / length_m, rounded to the nearest cell.
      *
-     * The sample is the static pressure at the mic.
+     * y = g1 (P1 - P0) + g2 (P2 - P0)
      */
+
+    fn float calc_mic_pressure(const float mic_position_m)
+    {
+        const size_t Z = L - 2;
+        const float P0 = g_ambient_pressure_pa;
+        const float ratio = mic_position_m / length_m;
+        const size_t i = std::max<size_t>(1, Z * ratio + 0.5f);
+        return static_pressure_pa[i] - P0;
+    }
 
     fn float calc_audio_sample()
     {
-        const size_t Z = L - 2;
-        const float ratio = mic_position_m / length_m;
-        const size_t i = std::max<size_t>(1, Z * ratio + 0.5f);
-        return static_pressure_pa[i];
+        const float p1 = calc_mic_pressure(mic1_position_m);
+        const float p2 = calc_mic_pressure(mic2_position_m);
+        return mic1_gain_ratio * p1 + mic2_gain_ratio * p2;
     }
 
     /*
@@ -2321,7 +2332,8 @@ struct mailbox_s
         std::array<std::atomic<double>, W> pistons_crank_theta_r = {};
         std::array<std::atomic<float>, W> pistons_connect_m = {};
         std::array<std::atomic<size_t>, W> pistons_connect_pipe = {};
-        std::array<std::atomic<float>, PIPE_COUNT> pipes_mic_position_m = {};
+        std::array<std::atomic<float>, PIPE_COUNT> pipes_mic1_position_m = {};
+        std::array<std::atomic<float>, PIPE_COUNT> pipes_mic2_position_m = {};
         std::array<std::atomic<float>, PIPE_COUNT> pipes_min_static_pressure_pa = {};
         std::array<std::atomic<float>, PIPE_COUNT> pipes_max_static_pressure_pa = {};
     }
@@ -2660,11 +2672,10 @@ struct implements_s: engine_s
 
     float calc_audio_sample()
     {
-        const float P0 = g_ambient_pressure_pa;
         float x = 0.0f;
         for(auto& pipe: pipes)
         {
-            x += pipe.calc_audio_sample() - P0;
+            x += pipe.calc_audio_sample();
         }
         x = dc.filter(x);
         x = convolution.filter(x);
@@ -2723,7 +2734,8 @@ struct implements_s: engine_s
         }
         for(size_t i = 0; i < PIPE_COUNT; i++)
         {
-            mailbox.out.pipes_mic_position_m[i] = pipes[i].mic_position_m;
+            mailbox.out.pipes_mic1_position_m[i] = pipes[i].mic1_position_m;
+            mailbox.out.pipes_mic2_position_m[i] = pipes[i].mic2_position_m;
             mailbox.out.pipes_min_static_pressure_pa[i] = pipes[i].min_static_pressure_pa;
             mailbox.out.pipes_max_static_pressure_pa[i] = pipes[i].max_static_pressure_pa;
         }
@@ -2783,7 +2795,8 @@ struct implements_s: engine_s
     size_t                        get_pipe_count                       ()                               const override { return PIPE_COUNT;                                         }
     size_t                        get_pipe_cells                       ()                               const override { return PIPE_CELLS;                                         }
     float                         get_pipe_length_m                    (const size_t pipe)              const override { return pipes[pipe].length_m;                               }
-    float                         get_pipe_mic_position_m              (const size_t pipe)              const override { return mailbox.out.pipes_mic_position_m[pipe];             }
+    float                         get_pipe_mic1_position_m             (const size_t pipe)              const override { return mailbox.out.pipes_mic1_position_m[pipe];            }
+    float                         get_pipe_mic2_position_m             (const size_t pipe)              const override { return mailbox.out.pipes_mic2_position_m[pipe];            }
     float                         get_pipe_min_static_pressure_pa      (const size_t pipe)              const override { return mailbox.out.pipes_min_static_pressure_pa[pipe];     }
     float                         get_pipe_max_static_pressure_pa      (const size_t pipe)              const override { return mailbox.out.pipes_max_static_pressure_pa[pipe];     }
     size_t                        get_piston_y                         ()                               const override { return PISTON_Y;                                           }
@@ -2838,7 +2851,7 @@ struct implements_s: engine_s
     const std::vector<size_t>&    get_buffer_size_history              ()                                     override { return producer.get_history();                                   }
 };
 
-struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 300, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
+struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 200, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
 {
     i4_2000cc_s()
     {
@@ -2900,20 +2913,23 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 300, 5, 1, 4, 7, inline_pistons_
         flows[1].chamber_volume_m3 = { 9999.0, 0.0013, 0.000, 0.0022, 9999.0 };
         flows[2].chamber_volume_m3 = { 9999.0, 0.0016, 0.000, 0.0024, 9999.0 };
         flows[3].chamber_volume_m3 = { 9999.0, 0.0019, 0.000, 0.0026, 9999.0 };
-        this->throttle.mapping.table = { 0.001, 0.02, 0.08, 1.0 };
+        this->throttle.mapping.table = { 0.0005, 0.02, 0.08, 1.0 };
         this->throttle.ramp_time_s = 0.05;
         piston_connects = {{
             { 0, 0.00f },
-            { 0, 0.10f },
-            { 0, 0.20f },
-            { 0, 0.30f }
+            { 0, 0.04f },
+            { 0, 0.08f },
+            { 0, 0.12f }
         }};
-        pipes[0].length_m = 1.6f;
-        pipes[0].mic_position_m = pipes[0].length_m;
-        pipes[0].min_static_pressure_pa = 105000.0f;
-        pipes[0].max_static_pressure_pa = 170000.0f;
+        pipes[0].length_m = 1.96f;
+        pipes[0].mic1_position_m = 1.96f;
+        pipes[0].mic1_gain_ratio = 1.00f;
+        pipes[0].mic2_position_m = 0.25f;
+        pipes[0].mic2_gain_ratio = 0.10f;
+        pipes[0].min_static_pressure_pa =  70000.0f;
+        pipes[0].max_static_pressure_pa = 160000.0f;
         this->dc.set_cutoff_frequency(8.0);
-        this->gain.ratio = 0.00003;
+        this->gain.ratio = 0.00001;
     }
 };
 

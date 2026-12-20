@@ -868,7 +868,8 @@ struct pipe_s: part_s
         const float y,
         const float z,
         const float length_m,
-        const float mic_position_m,
+        const float mic1_position_m,
+        const float mic2_position_m,
         const size_t cells,
         const signal_u<std::vector<float>> get_pipe_pressure,
         const float min_pressure_pa,
@@ -889,7 +890,8 @@ struct pipe_s: part_s
                 shapes[i].figure.load(GenMeshCylinder(radius_m, cell_height_m, g_mesh_slices));
                 shapes[i].figure.model.transform = MatrixRotateZ(g_rot90_r) * MatrixTranslate(i * cell_height_m, yy, 0.0f);
             }
-            connections.push_back({ calc_connect_point(mic_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
+            connections.push_back({ calc_connect_point(mic1_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
+            connections.push_back({ calc_connect_point(mic2_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
         }
 
     void update() override
@@ -1039,7 +1041,8 @@ struct parts_s
                 y,
                 pipe_z,
                 engine->get_pipe_length_m(y),
-                engine->get_pipe_mic_position_m(y),
+                engine->get_pipe_mic1_position_m(y),
+                engine->get_pipe_mic2_position_m(y),
                 engine->get_pipe_cells(),
                 [this](auto signal)-> const std::vector<float>& {
                     return this->engine->get_pipe_pressure_signal(signal);

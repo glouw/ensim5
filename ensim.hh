@@ -25,7 +25,8 @@ struct engine_s
     virtual size_t get_pipe_count() const = 0;
     virtual size_t get_pipe_cells() const = 0;
     virtual float get_pipe_length_m(const size_t pipe) const = 0;
-    virtual float get_pipe_mic_position_m(const size_t pipe) const = 0;
+    virtual float get_pipe_mic1_position_m(const size_t pipe) const = 0;
+    virtual float get_pipe_mic2_position_m(const size_t pipe) const = 0;
     virtual float get_pipe_min_static_pressure_pa(const size_t pipe) const = 0;
     virtual float get_pipe_max_static_pressure_pa(const size_t pipe) const = 0;
     virtual size_t get_piston_y() const = 0;
