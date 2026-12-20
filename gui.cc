@@ -301,7 +301,7 @@ struct widgets_s
 
     float measure_budget(ensim_n::engine_s* engine)
     {
-        const size_t samples = ensim_n::g_sample_rate_hz / 100;
+        const size_t samples = ensim_n::g_sample_rate_hz / 10;
         const double t0_s = GetTime();
         engine->run(samples);
         const double t1_s = GetTime();

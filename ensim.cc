@@ -2153,19 +2153,14 @@ struct convolution_filter_s
 template<typename T, size_t N>
 struct ring_s
 {
+    static_assert((N & (N - 1)) == 0);
     std::array<T, N> self = {};
     size_t head = 0;
     size_t tail = 0;
-    size_t elems = 0;
-
-    void clear()
-    {
-        head = tail = elems = 0;
-    }
 
     size_t size() const
     {
-        return elems;
+        return tail - head;
     }
 
     size_t capacity() const
@@ -2175,47 +2170,18 @@ struct ring_s
 
     void push_back(const T& value)
     {
-        self[tail++] = value;
-        tail %= N;
-        if(elems == N)
-        {
-            head++;
-            head %= N;
-        }
-        else
-        {
-            elems++;
-        }
-    }
-
-    bool empty() const
-    {
-        return elems == 0;
+        self[tail++ % N] = value;
+        head += size() > N;
     }
 
     void pop_front()
     {
-        if(not empty())
-        {
-            head++;
-            head %= N;
-            elems--;
-        }
-    }
-
-    size_t index(const size_t i) const
-    {
-        return (head + i) % N;
+        head += size() > 0;
     }
 
     T& operator[](const size_t i)
     {
-        return self[index(i)];
-    }
-
-    const T& operator[](const size_t i) const
-    {
-        return self[index(i)];
+        return self[(head + i) % N];
     }
 };
 
@@ -2230,6 +2196,7 @@ struct producer_s
     ring_s<size_t, history_size> history = {};
     std::vector<size_t> snapshot = {};
     std::vector<float> ready = {};
+    float last = 0.0f;
     std::mutex queue_mutex = {};
     std::mutex history_mutex = {};
     std::atomic<bool> done = false;
@@ -2239,6 +2206,7 @@ struct producer_s
         : engine(engine)
         {
             snapshot.reserve(history_size);
+            ready.reserve(queue_size);
         }
 
     ~producer_s()
@@ -2260,8 +2228,12 @@ struct producer_s
         ready.clear();
         for(size_t i = 0; i < samples; i++)
         {
-            ready.push_back(queue[0]);
-            queue.pop_front();
+            if(queue.size() > 0)
+            {
+                last = queue[0];
+                queue.pop_front();
+            }
+            ready.push_back(last);
         }
         std::lock_guard lock2(history_mutex);
         history.push_back(queue.size());
