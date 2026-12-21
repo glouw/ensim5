@@ -1553,6 +1553,7 @@ struct pipe_base_s
     float mic1_gain_ratio = 0.0f;
     float mic2_position_m = 0.0f;
     float mic2_gain_ratio = 0.0f;
+    float outlet_loss_ratio = 0.0f;
     float min_static_pressure_pa = 0.0f;
     float max_static_pressure_pa = 0.0f;
 
@@ -1665,6 +1666,18 @@ struct pipe_base_s
      * +-----+ +---+
      */
 
+    /*
+     *                  x
+     * i = 1 + (L - 2) ---    1 <= i <= L - 2
+     *                  l
+     */
+
+    fn size_t calc_cell(const float position_m)
+    {
+        const size_t i = 1 + position_m / length_m * (L - 2);
+        return std::min(i, L - 2);
+    }
+
     fn void calc_pipe_closed_left()
     {
         U_r[0] = U_r[1];
@@ -1674,23 +1687,38 @@ struct pipe_base_s
 
     /*
      *                     Ghost
-     *                     Patm
      * +---+     +-----+ +-----+
      * |   |     |     | |     |
      * | 0 | ... | L-2 | | L-1 |
      * |   |     |  Y  | |  Z  |
      * +---+     +-----+ +-----+
+     *
+     * w+ = Py - P0 + r c u
+     *
+     * w- = (b - 1) w+
+     *
+     *           w+ + w-          w+ - w-
+     * Pz = P0 + -------    uz = ---------
+     *              2              2 r c
      */
 
     fn void calc_pipe_open_right()
     {
         const size_t Y = L - 2;
         const size_t Z = L - 1;
-        const float u = U_ru[Y] / U_r[Y];
-        const float r = u >= 0.0f ? U_r[Y] : ambient_density_kg_per_m3_f;
+        const float P0 = g_ambient_pressure_pa;
+        const float ry = U_r[Y];
+        const float uy = U_ru[Y] / ry;
+        const float Py = calc_static_pressure(Y);
+        const float rc = sqrt(gamma_f * Py * ry);
+        const float wp = Py - P0 + rc * uy;
+        const float wm = (outlet_loss_ratio - 1.0f) * wp;
+        const float Ps = P0 + 0.5f * (wp + wm);
+        const float u = 0.5f * (wp - wm) / rc;
+        const float r = u >= 0.0f ? ry : ambient_density_kg_per_m3_f;
         U_r[Z] = r;
         U_ru[Z] = r * u;
-        U_rEs[Z] = calc_rEs_from_Ps(r, u, g_ambient_pressure_pa);
+        U_rEs[Z] = calc_rEs_from_Ps(r, u, Ps);
     }
 
     /*
@@ -1701,18 +1729,13 @@ struct pipe_base_s
      * +---+     +---+     |  Z  | |Ghost|
      *                     +-----+ +-----+
      *
-     * i = Z * mic_position_m / length_m, rounded to the nearest cell.
-     *
      * y = g1 (P1 - P0) + g2 (P2 - P0)
      */
 
     fn float calc_mic_pressure(const float mic_position_m)
     {
-        const size_t Z = L - 2;
         const float P0 = g_ambient_pressure_pa;
-        const float ratio = mic_position_m / length_m;
-        const size_t i = std::max<size_t>(1, Z * ratio + 0.5f);
-        return static_pressure_pa[i] - P0;
+        return static_pressure_pa[calc_cell(mic_position_m)] - P0;
     }
 
     fn float calc_audio_sample()
@@ -1734,13 +1757,12 @@ struct pipe_base_s
 
     fn void inject()
     {
-        const float dx_m = length_m / L;
+        const float dx_m = length_m / (L - 2);
         const float dt_s = g_dt_s / S;
         const float dt_dx = dt_s / dx_m;
         for(size_t i = 0; i < inlets; i++)
         {
-            const float ratio = in_connect_m[i] / length_m;
-            const size_t j = std::max<size_t>(1, ratio * (L - 1));
+            const size_t j = calc_cell(in_connect_m[i]);
             const float u = in_velocity_m_per_s[i];
             float r = 0.0f;
             float v = 0.0f;
@@ -1794,7 +1816,7 @@ struct pipe_base_s
 
     fn void calc_conserved()
     {
-        const float dx_m = length_m / L;
+        const float dx_m = length_m / (L - 2);
         const float dt_s = g_dt_s / S;
         const float dt_dx = dt_s / dx_m;
         for(size_t i = 1; i < L - 1; i++)
@@ -1838,10 +1860,10 @@ struct pipe_base_s
         {
             inject();
             calc_pipe_closed_left();
+            calc_pipe_open_right();
             calc_static_pressures();
             calc_speed_of_sounds();
             calc_absolute_speed_of_sounds();
-            calc_pipe_open_right();
             calc_fluxes();
             static_cast<D&>(*this).calc_flux_faces();
             calc_conserved();
@@ -2046,7 +2068,7 @@ struct vec3_s
 
 struct room_s
 {
-    static constexpr float dc_cutoff_hz = 100.0f;
+    static constexpr float dc_cutoff_hz = 25.0f;
     vec3_s dim = {};
     vec3_s imp = {};
     vec3_s mic = {};
@@ -2851,20 +2873,20 @@ struct implements_s: engine_s
     const std::vector<size_t>&    get_buffer_size_history              ()                                     override { return producer.get_history();                                   }
 };
 
-struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 200, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
+struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 256, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
 {
     i4_2000cc_s()
     {
         this->name = "I4 2000cc";
-        this->room.dim = { 6.99, 2.91, 6.98 };
-        this->room.imp = { 4.51, 0.31, 4.31 };
-        this->room.mic = { 4.01, 0.42, 4.02 };
-        this->room.beta = 0.95;
+        this->room.dim = { 2.32, 1.71, 3.21 };
+        this->room.imp = { 0.71, 0.34, 0.91 };
+        this->room.mic = { 1.02, 0.41, 1.28 };
+        this->room.beta = 0.89;
         this->room.order = 256;
-        this->room.impulse_size = 16384;
+        this->room.impulse_size = 8192;
         this->gearbox.ratios = { 0.0, 3.27, 2.13, 1.52, 1.15, 0.92, 0.74 };
         this->clutch.frequency_hz = 12.0;
-        this->clutch.damping_ratio = 0.15;
+        this->clutch.damping_ratio = 0.10;
         this->clutch.capacity_n_m = 450.0;
         this->limiter.max_angular_velocity_r_per_s = 900.0;
         this->limiter.limit_time_s = 0.05;
@@ -2921,15 +2943,16 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 200, 5, 1, 4, 7, inline_pistons_
             { 0, 0.08f },
             { 0, 0.12f }
         }};
-        pipes[0].length_m = 1.96f;
-        pipes[0].mic1_position_m = 1.96f;
+        pipes[0].length_m = 2.16f;
+        pipes[0].mic1_position_m = 2.16f;
         pipes[0].mic1_gain_ratio = 1.00f;
-        pipes[0].mic2_position_m = 0.25f;
-        pipes[0].mic2_gain_ratio = 0.10f;
+        pipes[0].mic2_position_m = 0.71f;
+        pipes[0].mic2_gain_ratio = 0.50f;
+        pipes[0].outlet_loss_ratio = 0.10f;
         pipes[0].min_static_pressure_pa =  70000.0f;
         pipes[0].max_static_pressure_pa = 160000.0f;
         this->dc.set_cutoff_frequency(8.0);
-        this->gain.ratio = 0.00001;
+        this->gain.ratio = 0.00002;
     }
 };
 
