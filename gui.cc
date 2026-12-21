@@ -1258,7 +1258,9 @@ struct window_s
     void draw(const parts_s& parts)
     {
         BeginMode3D(look.camera);
+#if 0
         DrawGrid(grid_steps, g_grid_step_size);
+#endif
         for(const auto& part: parts)
         {
             draw(*part.get());

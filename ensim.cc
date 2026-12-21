@@ -2873,7 +2873,7 @@ struct implements_s: engine_s
     const std::vector<size_t>&    get_buffer_size_history              ()                                     override { return producer.get_history();                                   }
 };
 
-struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 256, 5, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
+struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 200, 3, 1, 4, 7, inline_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
 {
     i4_2000cc_s()
     {
@@ -2938,21 +2938,21 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 256, 5, 1, 4, 7, inline_pistons_
         this->throttle.mapping.table = { 0.0005, 0.02, 0.08, 1.0 };
         this->throttle.ramp_time_s = 0.05;
         piston_connects = {{
-            { 0, 0.00f },
-            { 0, 0.04f },
-            { 0, 0.08f },
-            { 0, 0.12f }
+            { 0, 0.105f },
+            { 0, 0.108f },
+            { 0, 0.023f },
+            { 0, 0.000f }
         }};
         pipes[0].length_m = 2.16f;
         pipes[0].mic1_position_m = 2.16f;
         pipes[0].mic1_gain_ratio = 1.00f;
-        pipes[0].mic2_position_m = 0.71f;
-        pipes[0].mic2_gain_ratio = 0.50f;
+        pipes[0].mic2_position_m = 0.21f;
+        pipes[0].mic2_gain_ratio = 0.10f;
         pipes[0].outlet_loss_ratio = 0.10f;
         pipes[0].min_static_pressure_pa =  70000.0f;
         pipes[0].max_static_pressure_pa = 160000.0f;
         this->dc.set_cutoff_frequency(8.0);
-        this->gain.ratio = 0.00002;
+        this->gain.ratio = 0.00005;
     }
 };
 
