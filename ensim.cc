@@ -305,7 +305,9 @@ struct flow_s
             const double Mr0 = Ma - 0.5 * dM;
             const double Mr1 = 0.5 * Ma * Ma / dM;
             const double Mr = Ma > dM ? Mr0 : Mr1;
-            nozzle_mach[i] = mute * direction * Mr;
+            const double Mm = mute * direction * Mr;
+            const double Mc = clamper(Mm, -1.0, 1.0);
+            nozzle_mach[i] = Mc;
             nozzle_direction[i] = direction;
         }
     }
@@ -1913,6 +1915,10 @@ struct pipe_base_s
      *         header_length_m
      * port |====|===|==|======|> inlet
      *        t3   t2  t1   t0
+     *
+     *               Pj
+     * u <= 0   T = -----    u = 0
+     *              rj Rs
      */
 
     fn void push_headers()
@@ -1922,7 +1928,12 @@ struct pipe_base_s
             const float u = in_velocity_m_per_s[i];
             const float r = in_static_density_kg_per_m3[i];
             const float Ts = in_static_temperature_k[i];
-            headers[i].push({ u, r, Ts }, calc_header_delay(in_header_length_m[i], u, Ts));
+            const size_t j = calc_cell(in_connect_m[i]);
+            const float Rs = g_specific_gas_constant_j_per_kg_k;
+            const float Tj = calc_static_pressure(j) / (U_r[j] * Rs);
+            const float Th = u > 0.0f ? Ts : Tj;
+            const float uh = u > 0.0f ? u : 0.0f;
+            headers[i].push({ u, r, Ts }, calc_header_delay(in_header_length_m[i], uh, Th));
         }
     }
 
@@ -1948,6 +1959,12 @@ struct pipe_base_s
      *      rEs + Ps
      * H = ----------
      *         r
+     *
+     * u < 0
+     *
+     *     dt                r              Ps
+     * a = ---- |u|    r = -----    Ps = ---------
+     *      dx             1 + a          1 + y a
      */
 
     fn void inject()
@@ -1959,27 +1976,27 @@ struct pipe_base_s
         {
             const size_t j = calc_cell(in_connect_m[i]);
             const float u = out_velocity_m_per_s[i];
-            float r = 0.0f;
-            float v = 0.0f;
-            float H = 0.0f;
             if(u >= 0.0f)
             {
                 const float Ts = out_static_temperature_k[i];
                 const float Rs = g_specific_gas_constant_j_per_kg_k;
-                r = out_static_density_kg_per_m3[i];
-                v = u;
-                H = (calc_rEs_from_Ts(r, u, Ts) + r * Rs * Ts) / r;
+                const float r = out_static_density_kg_per_m3[i];
+                const float H = (calc_rEs_from_Ts(r, u, Ts) + r * Rs * Ts) / r;
+                const float mdot = r * u;
+                U_r[j] += dt_dx * mdot;
+                U_ru[j] += dt_dx * mdot * u;
+                U_rEs[j] += dt_dx * mdot * H;
             }
             else
             {
-                r = U_r[j];
-                v = U_ru[j] / r;
-                H = (U_rEs[j] + calc_static_pressure(j)) / r;
+                const float a = -dt_dx * u;
+                const float v = U_ru[j] / U_r[j];
+                const float Ps = calc_static_pressure(j) / (1.0f + gamma_f * a);
+                const float r = U_r[j] / (1.0f + a);
+                U_r[j] = r;
+                U_ru[j] = r * v;
+                U_rEs[j] = calc_rEs_from_Ps(r, v, Ps);
             }
-            const float mdot = r * u;
-            U_r[j] += dt_dx * mdot;
-            U_ru[j] += dt_dx * mdot * v;
-            U_rEs[j] += dt_dx * mdot * H;
         }
     }
 
@@ -3239,20 +3256,20 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 1, 100, 200, 4, 8, 1, 1, 4, 7, i
         this->room.beta = 0.91;
         this->room.order = 256;
         this->room.impulse_size = 8192;
-        this->gearbox.ratios = { 0.0, 3.27, 2.13, 1.52, 1.15, 0.92, 0.74 };
-        this->clutch.frequency_hz = 12.0;
-        this->clutch.damping_ratio = 0.10;
+        this->gearbox.ratios = { 0.0, 13.41, 8.73, 6.23, 4.72, 3.77, 3.03 };
+        this->clutch.frequency_hz = 5.5;
+        this->clutch.damping_ratio = 0.20;
         this->clutch.capacity_n_m = 450.0;
-        this->limiter.max_angular_velocity_r_per_s = 900.0;
-        this->limiter.limit_time_s = 0.05;
-        this->load.mass_kg = 400.0;
-        this->load.radius_m = 0.24;
-        this->load.rod_friction_n_m_s_per_r = 0.15;
-        this->load.brake_friction_n_m_s_per_r = 3.6;
-        this->load.max_angular_velocity_r_per_s = 1000.0;
-        this->load.angular_velocity_r_per_s = 100.0;
-        this->flywheel.mass_kg = 5.5;
-        this->flywheel.radius_m = 0.115;
+        this->limiter.max_angular_velocity_r_per_s = 800.0;
+        this->limiter.limit_time_s = 0.12;
+        this->load.mass_kg = 2110.0;
+        this->load.radius_m = 0.360;
+        this->load.rod_friction_n_m_s_per_r = 3.5;
+        this->load.brake_friction_n_m_s_per_r = 50.0;
+        this->load.max_angular_velocity_r_per_s = 250.0;
+        this->load.angular_velocity_r_per_s = 20.0;
+        this->flywheel.mass_kg = 7.5;
+        this->flywheel.radius_m = 0.140;
         this->flywheel.angular_velocity_r_per_s = 300.0;
         this->crankshaft.mass_kg = 16.0;
         this->crankshaft.radius_m = 0.075;
@@ -3263,7 +3280,7 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 1, 100, 200, 4, 8, 1, 1, 4, 7, i
         this->pistons.head_mass_density_kg_per_m3.fill(2700.0);
         this->pistons.head_compression_height_m.fill(0.015);
         this->pistons.head_clearance_height_m.fill(0.0086);
-        this->pistons.friction_n_m_s2_per_r2.fill(0.00001);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00002);
         this->inlet_cam.ramp_theta_r.fill(g_pi_r * 0.95);
         this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.90);
         double theta0_r = 0.0;
@@ -3340,54 +3357,63 @@ struct i4_2000cc_s: implements_s<4, 5, 0, 2, 3, 1, 100, 200, 4, 8, 1, 1, 4, 7, i
     }
 };
 
-struct v6_3700cc_s: implements_s<6, 5, 0, 2, 3, 1, 100, 100, 4, 4, 1, 2, 4, 7, v_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
+struct v6_3700cc_s: implements_s<6, 5, 0, 2, 3, 1, 128, 128, 4, 4, 1, 2, 4, 7, v_pistons_s, cams_s, sparkplugs_s, hllc_pipe_s>
 {
     v6_3700cc_s()
     {
         this->name = "V6 3700cc";
-        this->room.dim = { 5.82, 2.71, 5.81 };
-        this->room.intake_imp = { 5.04, 0.22, 4.18 };
-        this->room.exhaust_imp = { 3.72, 0.24, 4.71 };
-        this->room.mic = { 4.34, 0.38, 4.34 };
-        this->room.beta = 0.91;
+        this->room.dim = { 6.10, 2.70, 7.90 };
+        this->room.intake_imp = { 3.52, 0.26, 2.52 };
+        this->room.exhaust_imp = { 2.78, 0.29, 2.77 };
+        this->room.mic = { 2.94, 0.33, 2.52 };
+        this->room.beta = 0.89;
         this->room.order = 256;
         this->room.impulse_size = 8192;
-        this->gearbox.ratios = { 0.0, 3.60, 2.50, 1.85, 1.45, 1.17, 0.95 };
-        this->clutch.frequency_hz = 5.0;
-        this->clutch.damping_ratio = 0.30;
-        this->clutch.capacity_n_m = 1000.0;
-        this->limiter.max_angular_velocity_r_per_s = 900.0;
-        this->limiter.limit_time_s = 0.05;
-        this->load.mass_kg = 900.0;
-        this->load.radius_m = 0.26;
-        this->load.rod_friction_n_m_s_per_r = 0.15;
-        this->load.brake_friction_n_m_s_per_r = 18.0;
-        this->load.max_angular_velocity_r_per_s = 1000.0;
-        this->load.angular_velocity_r_per_s = 100.0;
-        this->flywheel.mass_kg = 8.0;
-        this->flywheel.radius_m = 0.125;
-        this->flywheel.angular_velocity_r_per_s = 300.0;
+        this->gearbox.ratios = { 0.0, 14.01, 8.58, 6.00, 4.69, 3.69, 2.93 };
+        this->clutch.frequency_hz = 5.5;
+        this->clutch.damping_ratio = 0.20;
+        this->clutch.capacity_n_m = 700.0;
+        this->limiter.max_angular_velocity_r_per_s = 800.0;
+        this->limiter.limit_time_s = 0.12;
+        this->load.mass_kg = 2574.0;
+        this->load.radius_m = 0.360;
+        this->load.rod_friction_n_m_s_per_r = 4.0;
+        this->load.brake_friction_n_m_s_per_r = 60.0;
+        this->load.max_angular_velocity_r_per_s = 250.0;
+        this->load.angular_velocity_r_per_s = 20.0;
+        this->flywheel.mass_kg = 12.0;
+        this->flywheel.radius_m = 0.140;
+        this->flywheel.angular_velocity_r_per_s = 200.0;
         this->crankshaft.mass_kg = 22.0;
         this->crankshaft.radius_m = 0.075;
         this->pistons.v_angle_r = g_pi_r / 3.0;
         this->pistons.diameter_m.fill(0.0955);
-        this->pistons.crank_throw_length_m.fill(0.04335);
-        this->pistons.connecting_rod_length_m.fill(0.1527);
-        this->pistons.connecting_rod_mass_kg.fill(0.500);
+        this->pistons.crank_throw_length_m.fill(0.0430);
+        this->pistons.connecting_rod_length_m.fill(0.1495);
+        this->pistons.connecting_rod_mass_kg.fill(0.575);
         this->pistons.head_mass_density_kg_per_m3.fill(2700.0);
         this->pistons.head_compression_height_m.fill(0.015);
-        this->pistons.head_clearance_height_m.fill(0.0091);
-        this->pistons.friction_n_m_s2_per_r2.fill(0.00001);
-        this->inlet_cam.ramp_theta_r.fill(g_pi_r * 0.95);
-        this->outlet_cam.ramp_theta_r.fill(g_pi_r * 0.90);
+        this->pistons.head_clearance_height_m.fill(0.0086);
+        this->pistons.friction_n_m_s2_per_r2.fill(0.00003);
+        this->inlet_cam.ramp_theta_r.fill(248.0 / 1.342 * g_pi_r / 180.0);
+        this->outlet_cam.ramp_theta_r.fill(248.0 / 1.342 * g_pi_r / 180.0);
         this->pistons.calc_bank_angles();
+
+        /*
+         * in   2 deg BTDC ... 66 deg ABDC   248 deg
+         *
+         * ex  68 deg BBDC ...  0 deg BTDC   248 deg
+         *
+         * ramp = 248 / 1.342
+         */
+
         double tdc_r = 0.0;
         for(const size_t i: { 0, 1, 2, 3, 4, 5 })
         {
             this->pistons.theta0_r[i] = tdc_r - this->pistons.bank_angle_r[i];
-            this->inlet_cam.engage_theta_r[i]  = tdc_r + g_otto_intake_cycle_r - 0.75;
-            this->sparkplugs.engage_theta_r[i] = tdc_r + g_otto_combustion_cycle_r - 0.2;
-            this->outlet_cam.engage_theta_r[i] = tdc_r + g_otto_exhaust_cycle_r - 0.48;
+            this->inlet_cam.engage_theta_r[i]  = tdc_r + g_otto_intake_cycle_r - 2.0 * g_pi_r / 180.0;
+            this->sparkplugs.engage_theta_r[i] = tdc_r + g_otto_combustion_cycle_r - 0.38;
+            this->outlet_cam.engage_theta_r[i] = tdc_r + g_otto_exhaust_cycle_r - 68.0 * g_pi_r / 180.0;
             tdc_r += g_otto_cycle_r / get_width();
         }
         for(auto& flow: this->flows)
@@ -3395,22 +3421,45 @@ struct v6_3700cc_s: implements_s<6, 5, 0, 2, 3, 1, 100, 100, 4, 4, 1, 2, 4, 7, v
             flow.turbulence_ratio = 0.15;
             flow.chamber_nozzle_open_ratio.fill(1.0);
             flow.chamber_nozzle_flow_area_m2 = {
-                0.0006,
-                0.0041,
-                0.0029,
+                0.0012,
+                0.0015,
+                0.0010,
                 0.0036,
             };
+            flow.chamber_volume_m3 = { 9999.0, 0.00100, 0.000, 0.00150, 9999.0 };
         }
-        this->throttle.mapping.table = { 0.0003, 0.02, 0.08, 1.0 };
+        this->throttle.mapping.table = { 0.0009, 0.03, 0.12, 1.0 };
         this->throttle.ramp_time_s = 0.05;
+
+        /*
+         * ex   0      2      4
+         *      |      |      |
+         *    |=+======+======+===> 0.88 m
+         *
+         *      1      3      5
+         *      |      |      |
+         *    |=+======+======+====> 0.95 m
+         */
+
         exhaust_connects = {{
-            { 0, 0.000f, 0.83 },
-            { 1, 0.000f, 0.87 },
-            { 0, 0.060f, 0.21 },
-            { 1, 0.080f, 0.59 },
-            { 0, 0.180f, 0.25 },
-            { 1, 0.290f, 0.10 }
+            { 0, 0.000f, 0.34 },
+            { 1, 0.045f, 0.25 },
+            { 0, 0.044f, 0.44 },
+            { 1, 0.102f, 0.12 },
+            { 0, 0.115f, 0.19 },
+            { 1, 0.185f, 0.30 }
         }};
+
+        /*
+         *             c             3 c
+         * L = 0.71   ---- = 142    ---- = 426
+         *            4 L            4 L
+         *
+         * |=+====+====+====+=======+======= throttle
+         *                         mic
+         *                       2 L / 3
+         */
+
         intake_connects = {{
             { 0, 0.000f, 0.25 },
             { 0, 0.046f, 0.25 },
@@ -3419,42 +3468,36 @@ struct v6_3700cc_s: implements_s<6, 5, 0, 2, 3, 1, 100, 100, 4, 4, 1, 2, 4, 7, v
             { 0, 0.142f, 0.25 },
             { 0, 0.248f, 0.25 }
         }};
-        flows[0].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00199, 9999.0 };
-        flows[1].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00166, 9999.0 };
-        flows[2].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00162, 9999.0 };
-        flows[3].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00118, 9999.0 };
-        flows[4].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00107, 9999.0 };
-        flows[5].chamber_volume_m3 = { 9999.0, 0.00150, 0.000, 0.00148, 9999.0 };
         {
             auto& pipe = exhaust_pipes[0];
             pipe.length_m = 0.88f;
-            pipe.mic_position_m = 0.88f;
-            pipe.mic_gain_ratio = 0.89f;
-            pipe.outlet_loss_ratio = 0.10f;
-            pipe.min_static_pressure_pa = 100000.0f;
-            pipe.max_static_pressure_pa = 160000.0f;
+            pipe.mic_position_m = 0.85f;
+            pipe.mic_gain_ratio = 1.30f;
+            pipe.outlet_loss_ratio = 0.20f;
+            pipe.min_static_pressure_pa = 30000.0f;
+            pipe.max_static_pressure_pa = 370000.0f;
         }
         {
             auto& pipe = exhaust_pipes[1];
-            pipe.length_m = 0.88f;
-            pipe.mic_position_m = 0.88f;
-            pipe.mic_gain_ratio = 0.79f;
-            pipe.outlet_loss_ratio = 0.10f;
-            pipe.min_static_pressure_pa = 100000.0f;
-            pipe.max_static_pressure_pa = 160000.0f;
+            pipe.length_m = 0.95f;
+            pipe.mic_position_m = 0.92f;
+            pipe.mic_gain_ratio = 1.30f;
+            pipe.outlet_loss_ratio = 0.20f;
+            pipe.min_static_pressure_pa = 30000.0f;
+            pipe.max_static_pressure_pa = 370000.0f;
         }
         {
             auto& pipe = intake_pipes[0];
             pipe.length_m = 0.71f;
-            pipe.mic_position_m = 0.61f;
-            pipe.mic_gain_ratio = 0.99f;
+            pipe.mic_position_m = 0.47f;
+            pipe.mic_gain_ratio = 0.14f;
             pipe.outlet_loss_ratio = 0.10f;
-            pipe.min_static_pressure_pa = 130000.0f;
-            pipe.max_static_pressure_pa = 150000.0f;
+            pipe.min_static_pressure_pa = 10000.0f;
+            pipe.max_static_pressure_pa = 370000.0f;
         }
         this->intake_dc.set_cutoff_frequency(8.0);
         this->exhaust_dc.set_cutoff_frequency(8.0);
-        this->gain.ratio = 0.00001;
+        this->gain.ratio = 0.0000063;
     }
 };
 
