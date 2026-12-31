@@ -1,6 +1,6 @@
 ## ENSIM5
 
-![](img/raylib3.png)
+![](img/v6.png)
 
 Ensim5 is a single threaded, branch free, allocation free, real time internal combustion engine audio DSP with 250Hz input/output control.
 
