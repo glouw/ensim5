@@ -11,6 +11,7 @@
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <string>
 #include <vector>
 
 #include <raylib.h>
@@ -26,9 +27,10 @@ constexpr size_t g_xres_p = 1920;
 constexpr size_t g_yres_p = 1080;
 constexpr float g_xmid_p = g_xres_p / 2.0f;
 constexpr size_t g_mesh_slices = 10;
+constexpr float g_steel_density_kg_per_m3 = 7600.0f;
 constexpr float g_font_size = 1.0f;
 constexpr Color g_plot_signal_colors[] = { RED, BLUE, GREEN, PURPLE, BROWN, YELLOW };
-constexpr float g_grid_step_size = 0.125f;
+constexpr float g_grid_step_size = 0.21f;
 constexpr float g_rot90_r = 90.0f * DEG2RAD;
 
 struct widget_s
@@ -441,11 +443,20 @@ struct widgets_s
         std::vector<std::unique_ptr<widget_s>> left;
         left.push_back(
             make_plot<std::vector<float>>(
-                "pipe pressure (pascals)",
+                "intake pipe pressure (pascals)",
                 [this](auto signal)-> auto& {
-                    return engine->get_pipe_pressure_signal(signal);
+                    return engine->get_intake_pipe_pressure_signal(signal);
                 },
-                -1, engine->get_pipe_count(), false
+                -1, engine->get_intake_pipe_count(), false
+            )
+        );
+        left.push_back(
+            make_plot<std::vector<float>>(
+                "exhaust pipe pressure (pascals)",
+                [this](auto signal)-> auto& {
+                    return engine->get_exhaust_pipe_pressure_signal(signal);
+                },
+                -1, engine->get_exhaust_pipe_count(), false
             )
         );
         left.push_back(
@@ -473,6 +484,15 @@ struct widgets_s
             )
         );
         left.push_back(
+            make_plot<std::vector<double>>(
+                "engine inertia torque (n-m)",
+                [this](auto)-> auto& {
+                    return engine->get_engine_inertia_torque_signal_n_m();
+                },
+                signal_samples, 1, false
+            )
+        );
+        left.push_back(
             make_plot<std::vector<float>>(
                 "audio signal",
                 [this](auto)-> auto& {
@@ -493,10 +513,10 @@ struct widgets_s
         left.push_back(
             make_plot<std::vector<float>>(
                 "room impulse response",
-                [this](auto)-> auto& {
-                    return engine->get_impulse_signal();
+                [this](auto signal)-> auto& {
+                    return signal == 0 ? engine->get_intake_impulse_signal() : engine->get_exhaust_impulse_signal();
                 },
-                -1, 1, false
+                -1, 2, false
             )
         );
         float y_p = 0.0f;
@@ -560,6 +580,21 @@ float calc_circle_radius_m(const float area_m2)
     return std::sqrt(area_m2 / std::numbers::pi_v<float>);
 }
 
+void draw_text(const std::string& text, const Vector3 point, const Color color, const Camera3D& camera)
+{
+    static constexpr int font_size = 10;
+    if(Vector3DotProduct(point - camera.position, camera.target - camera.position) <= 0.0f)
+    {
+        return;
+    }
+    const Vector2 mid = GetWorldToScreen(point, camera);
+    const int width_p = MeasureText(text.c_str(), font_size);
+    const int x_p = mid.x - width_p / 2.0f;
+    const int y_p = mid.y - font_size / 2.0f;
+    DrawRectangle(x_p - 2, y_p - 1, width_p + 4, font_size + 2, BLACK);
+    DrawText(text.c_str(), x_p, y_p, font_size, color);
+}
+
 struct link_s
 {
     static constexpr float radius_m = 0.002f;
@@ -567,10 +602,16 @@ struct link_s
     Vector3 from = {};
     Vector3 to = {};
     Color color = BLUE;
+    std::string label = {};
 
     void draw() const
     {
         DrawCylinderEx(from, to, radius_m, radius_m, sides, color);
+    }
+
+    void draw_label(const Camera3D& camera) const
+    {
+        draw_text(label, Vector3Lerp(from, to, 0.5f), color, camera);
     }
 };
 
@@ -579,8 +620,8 @@ struct part_s
     static constexpr Vector3 render_scale = { 1.0f, 1.0f, 1.0f };
     float x = 0.0;
     float z = 0.0;
-    size_t x_id = 0;
-    size_t y_id = 0;
+    int x_id = 0;
+    int y_id = 0;
     bool panicking = false;
     size_t panicks = 0;
     Vector3 origin = {};
@@ -611,8 +652,8 @@ struct part_s
         rlSetMatrixProjection(projection);
     }
 
-    size_t get_x_id() const { return x_id; }
-    size_t get_y_id() const { return y_id; }
+    int get_x_id() const { return x_id; }
+    int get_y_id() const { return y_id; }
     virtual std::span<const shape_s> get_shapes() const = 0;
     virtual void update() = 0;
     virtual ~part_s() = default;
@@ -640,11 +681,22 @@ struct part_s
             connection.draw();
         }
     }
+
+    virtual void draw_label(const Camera3D& camera) const
+    {
+        for(const auto& connection: connections)
+        {
+            if(not connection.label.empty())
+            {
+                connection.draw_label(camera);
+            }
+        }
+    }
 };
 
 struct port_s: part_s
 {
-    static constexpr float depth_m = g_grid_step_size / 32.0f;
+    static constexpr float depth_m = 0.0065f;
     std::array<shape_s, 1> shapes = {};
     float radius_m = 0.0f;
     sample_u<float> get_open_ratio;
@@ -654,7 +706,8 @@ struct port_s: part_s
          const float area_m2,
          const sample_u<float> get_open_ratio,
          const std::optional<Vector3> link_to = std::nullopt,
-         const Color link_color = BLUE)
+         const Color link_color = BLUE,
+         const float header_length_m = 0.0f)
         : part_s(x, z)
         , radius_m(calc_circle_radius_m(area_m2))
         , get_open_ratio(get_open_ratio)
@@ -663,7 +716,8 @@ struct port_s: part_s
             shapes[0].figure.model.transform = MatrixTranslate(0.0f, -0.5f * depth_m, 0.0f) * MatrixRotateX(g_rot90_r);
             if(link_to)
             {
-                connections.push_back({ origin + Vector3(0.0f, radius_m, 0.5f * (g_grid_step_size + depth_m)), *link_to, link_color });
+                const float side = link_to->z < z ? -1.0f : 1.0f;
+                connections.push_back({ origin + Vector3(0.0f, radius_m, 0.5f * (g_grid_step_size + side * depth_m)), *link_to, link_color, TextFormat("%.2f m", header_length_m) });
             }
         }
 
@@ -684,7 +738,7 @@ struct port_s: part_s
 
 struct chamber_s: part_s
 {
-    static constexpr float side_m = g_grid_step_size / 2.0f;
+    static constexpr float side_m = 0.085f;
     std::array<shape_s, 1> shapes = {};
     sample_u<bool> get_panic = {};
 
@@ -719,7 +773,6 @@ struct chamber_s: part_s
 
 struct disk_s: part_s
 {
-    static constexpr float density_kg_per_m3 = 7600.0f;
     std::array<shape_s, 1> shapes = {};
     sample_u<float> get_theta_r = {};
 
@@ -732,7 +785,7 @@ struct disk_s: part_s
         : part_s(x, z)
         , get_theta_r(get_theta_r)
         {
-            const float height_m = calc_cylinder_height_m(mass_kg / density_kg_per_m3, radius_m);
+            const float height_m = calc_cylinder_height_m(mass_kg / g_steel_density_kg_per_m3, radius_m);
             shapes[0].figure.load(GenMeshCylinder(radius_m, height_m, g_mesh_slices));
             shapes[0].figure.model.transform = MatrixRotateX(g_rot90_r) * MatrixRotateY(g_rot90_r);
         }
@@ -753,7 +806,7 @@ struct disk_s: part_s
 
 struct pop_disk_s: disk_s
 {
-    static constexpr float pop_by = 0.25f * g_grid_step_size;
+    static constexpr float pop_by_m = 0.05f;
     sample_u<bool> pop = {};
 
     pop_disk_s(
@@ -774,20 +827,143 @@ struct pop_disk_s: disk_s
         Vector3 position = origin;
         if(pop())
         {
-            position.x -= pop_by;
+            position.x -= pop_by_m;
         }
         shapes[0].position = position;
+    }
+};
+
+/*
+ *      +-----+
+ *      |  o  |  + throw       | | rod | |
+ *      |     |  |             | |     | |
+ *  ____|     |____            | |     | |
+ * |       +       |           | |       |
+ *  \             /  R         | |     | |
+ *    \ _______ /              |_|     |_|
+ *
+ *             pi  2
+ * m = 2 t p [ --- R  + 2 w (r + w) ]     r = throw
+ *              2
+ *           _______________________________
+ *          /  2       m
+ * R =  _  /  ---- [ ------- - 2 w (r + w) ]
+ *       \/    pi     2 t p
+ */
+
+struct crank_web_s
+{
+    static constexpr float thickness_m = 0.023f;
+    static constexpr float half_width_m = 0.018f;
+    float height_m = 0.0f;
+    float radius_m = 0.0f;
+    float inner_m = 0.0f;
+
+    crank_web_s(const float mass_kg, const float crank_diameter_m, const float conrod_depth_m)
+        : height_m(0.5f * crank_diameter_m + half_width_m)
+        , inner_m(0.5f * conrod_depth_m)
+        {
+            const float area_m2 = mass_kg / (2.0f * thickness_m * g_steel_density_kg_per_m3) - 2.0f * half_width_m * height_m;
+            radius_m = std::max(half_width_m, calc_circle_radius_m(2.0f * std::max(area_m2, 0.0f)));
+        }
+
+    std::vector<Vector2> calc_outline() const
+    {
+        std::vector<Vector2> outline = {
+            { +half_width_m, 0.0f },
+            { +half_width_m, height_m },
+            { -half_width_m, height_m },
+            { -half_width_m, 0.0f },
+        };
+        for(size_t i = 0; i <= g_mesh_slices; i++)
+        {
+            const float theta_r = std::numbers::pi_v<float> * (1.0f + static_cast<float>(i) / g_mesh_slices);
+            outline.push_back({ radius_m * cosf(theta_r), radius_m * sinf(theta_r) });
+        }
+        return outline;
+    }
+
+    /*
+     *      b1 ----- a1
+     *     / |      / |
+     *   o1  |    o0  |
+     *     \ |      \ |
+     *      b0 ----- a0
+     *
+     *     x0        x1
+     */
+
+    Mesh gen_mesh() const
+    {
+        const std::vector<Vector2> outline = calc_outline();
+        std::vector<Vector3> vertices = {};
+        for(const float x0: { -inner_m - thickness_m, inner_m })
+        for(size_t i = 0; i < outline.size(); i++)
+        {
+            const float x1 = x0 + thickness_m;
+            const Vector2 p = outline[i];
+            const Vector2 q = outline[(i + 1) % outline.size()];
+            const Vector3 o0 = { x1, 0.0f, 0.0f };
+            const Vector3 o1 = { x0, 0.0f, 0.0f };
+            const Vector3 a0 = { x1, p.y, p.x };
+            const Vector3 a1 = { x1, q.y, q.x };
+            const Vector3 b0 = { x0, p.y, p.x };
+            const Vector3 b1 = { x0, q.y, q.x };
+            vertices.insert(vertices.end(), {
+                o0, a1, a0,
+                o1, b0, b1,
+                a0, a1, b1,
+                a0, b1, b0,
+            });
+        }
+        Mesh mesh = {};
+        mesh.vertexCount = vertices.size();
+        mesh.triangleCount = vertices.size() / 3;
+        mesh.vertices = static_cast<float*>(MemAlloc(vertices.size() * sizeof(Vector3)));
+        std::copy(vertices.begin(), vertices.end(), reinterpret_cast<Vector3*>(mesh.vertices));
+        UploadMesh(&mesh, false);
+        return mesh;
+    }
+};
+
+/*
+ *    w
+ *  +---+
+ *  |   |
+ *  |   | l      m = w d l p     w = k d
+ *  |   |
+ *  +---+ d
+ *           _________
+ *          /    m
+ * d =  _  /  -------
+ *       \/    k l p
+ */
+
+struct conrod_s
+{
+    static constexpr float aspect_ratio = 15.0f / 7.0f;
+    float height_m = 0.0f;
+    float depth_m = 0.0f;
+    float width_m = 0.0f;
+
+    conrod_s(const float mass_kg, const float height_m)
+        : height_m(height_m)
+        , depth_m(std::sqrt(mass_kg / (aspect_ratio * height_m * g_steel_density_kg_per_m3)))
+        , width_m(aspect_ratio * depth_m)
+        {
+        }
+
+    Mesh gen_mesh() const
+    {
+        return GenMeshCube(width_m, height_m, depth_m);
     }
 };
 
 struct piston_s: part_s
 {
     float head_height_m = 0.0f;
-    float conrod_width_m = 0.015f;
-    float conrod_depth_m = 0.007f;
-    float counter_weight_height_m = 0.0f;
-    float counter_weight_depth_m = 2.0f * conrod_depth_m;
-    float counter_weight_width_m = 2.0f * conrod_width_m;
+    conrod_s conrod;
+    float bank_angle_r = 0.0f;
     std::array<shape_s, 3> shapes = {};
     sample_u<float> get_pin_y_m = {};
     sample_u<float> get_pin_phi_r = {};
@@ -799,27 +975,35 @@ struct piston_s: part_s
         const float z,
         const float head_radius_m,
         const float head_height_m,
+        const float conrod_mass_kg,
         const float conrod_height_m,
         const float crank_diameter_m,
+        const float crank_mass_kg,
+        const float bank_angle_r,
         const sample_u<float> get_pin_y_m,
         const sample_u<float> get_pin_phi_r,
         const sample_u<float> get_crank_theta_r,
         const sample_u<bool> get_panic)
         : part_s(x, z)
         , head_height_m(head_height_m)
-        , counter_weight_height_m(1.2f * crank_diameter_m)
+        , conrod(conrod_mass_kg, conrod_height_m)
+        , bank_angle_r(bank_angle_r)
         , get_pin_y_m(get_pin_y_m)
         , get_pin_phi_r(get_pin_phi_r)
         , get_crank_theta_r(get_crank_theta_r)
         , get_panic(get_panic)
         {
             shapes[0].figure.load(GenMeshCylinder(head_radius_m, head_height_m, g_mesh_slices));
-            shapes[1].figure.load(GenMeshCube(conrod_width_m, conrod_height_m, conrod_depth_m));
-            shapes[2].figure.load(GenMeshCube(counter_weight_width_m, counter_weight_height_m, counter_weight_depth_m));
+            shapes[1].figure.load(conrod.gen_mesh());
+            shapes[2].figure.load(crank_web_s(crank_mass_kg, crank_diameter_m, conrod.depth_m).gen_mesh());
             shapes[0].figure.model.transform = MatrixRotateY(g_rot90_r);
             shapes[1].figure.model.transform = MatrixRotateY(g_rot90_r) * MatrixTranslate(0.0f, -0.5f * conrod_height_m, 0.0f);
-            shapes[2].figure.model.transform = MatrixRotateY(g_rot90_r);
         }
+
+    Vector3 calc_bore_point(const float y_m) const
+    {
+        return { x, y_m * cosf(bank_angle_r), z + y_m * sinf(bank_angle_r) };
+    }
 
     void update() override
     {
@@ -827,12 +1011,15 @@ struct piston_s: part_s
         {
             panic();
         }
-        shapes[0].position = { x, get_pin_y_m() - head_height_m / 2.0f, z };
-        shapes[1].position = { x, get_pin_y_m(), z };
-        shapes[2].position = { x - conrod_depth_m, 0.0f, z };
+        const float pin_y_m = get_pin_y_m();
+        shapes[0].position = calc_bore_point(pin_y_m - head_height_m / 2.0f);
+        shapes[1].position = calc_bore_point(pin_y_m);
+        shapes[2].position = { x, 0.0f, z };
+        shapes[0].rotation = { 1.0f, 0.0f, 0.0f };
         shapes[1].rotation = { 1.0f, 0.0f, 0.0f };
         shapes[2].rotation = { 1.0f, 0.0f, 0.0f };
-        shapes[1].theta_degrees = RAD2DEG * get_pin_phi_r();
+        shapes[0].theta_degrees = RAD2DEG * bank_angle_r;
+        shapes[1].theta_degrees = RAD2DEG * (bank_angle_r + get_pin_phi_r());
         shapes[2].theta_degrees = RAD2DEG * get_crank_theta_r();
         shapes[0].color = panicking ? RED : WHITE;
         shapes[1].color = panicking ? RED : WHITE;
@@ -868,8 +1055,7 @@ struct pipe_s: part_s
         const float y,
         const float z,
         const float length_m,
-        const float mic1_position_m,
-        const float mic2_position_m,
+        const float mic_position_m,
         const size_t cells,
         const signal_u<std::vector<float>> get_pipe_pressure,
         const float min_pressure_pa,
@@ -890,8 +1076,7 @@ struct pipe_s: part_s
                 shapes[i].figure.load(GenMeshCylinder(radius_m, cell_height_m, g_mesh_slices));
                 shapes[i].figure.model.transform = MatrixRotateZ(g_rot90_r) * MatrixTranslate(i * cell_height_m, yy, 0.0f);
             }
-            connections.push_back({ calc_connect_point(mic1_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
-            connections.push_back({ calc_connect_point(mic2_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)] });
+            connections.push_back({ calc_connect_point(mic_position_m), link_to, g_plot_signal_colors[static_cast<size_t>(y)], {} });
         }
 
     void update() override
@@ -921,6 +1106,13 @@ struct pipe_s: part_s
         return less;
     }
 
+    void draw_label(const Camera3D& camera) const override
+    {
+        const std::string text = TextFormat("%.2f m", length_m);
+        const Color color = g_plot_signal_colors[static_cast<size_t>(y)];
+        draw_text(text, calc_cell_point(cells / 2, 0.5f * cell_height_m), color, camera);
+    }
+
     Vector3 calc_connect_point(const float connect_m) const
     {
         const size_t cell = std::max<size_t>(1, connect_m / length_m * (cells - 1));
@@ -931,19 +1123,22 @@ struct pipe_s: part_s
 struct room_s: part_s
 {
     static constexpr float sphere_radius_m = 0.05;
-    std::array<shape_s, 3> shapes = {};
+    std::array<shape_s, 4> shapes = {};
     std::tuple<float,float,float> mic_position;
-    std::tuple<float,float,float> impulse_position;
+    std::tuple<float,float,float> intake_impulse_position;
+    std::tuple<float,float,float> exhaust_impulse_position;
 
     room_s(
         const float x,
         const float z,
         const std::tuple<float,float,float> dimensions,
         const std::tuple<float,float,float> mic_position,
-        const std::tuple<float,float,float> impulse_position)
+        const std::tuple<float,float,float> intake_impulse_position,
+        const std::tuple<float,float,float> exhaust_impulse_position)
         : part_s(x, z)
         , mic_position(mic_position)
-        , impulse_position(impulse_position)
+        , intake_impulse_position(intake_impulse_position)
+        , exhaust_impulse_position(exhaust_impulse_position)
         {
             {
                 const auto [width_m, height_m, length_m] = dimensions;
@@ -953,6 +1148,8 @@ struct room_s: part_s
                 shapes[1].figure.load(GenMeshSphere(sphere_radius_m, g_mesh_slices, g_mesh_slices));
             }{
                 shapes[2].figure.load(GenMeshSphere(sphere_radius_m, g_mesh_slices, g_mesh_slices));
+            }{
+                shapes[3].figure.load(GenMeshSphere(sphere_radius_m, g_mesh_slices, g_mesh_slices));
             }
         }
 
@@ -970,9 +1167,11 @@ struct room_s: part_s
             shapes[1].position = origin + Vector3(x_m, y_m, z_m);
             shapes[1].color = RED;
         }{
-            const auto [x_m, y_m, z_m] = impulse_position;
-            shapes[2].position = origin + Vector3(x_m, y_m, z_m);
+            shapes[2].position = calc_intake_impulse_point();
             shapes[2].color = BLUE;
+        }{
+            shapes[3].position = calc_exhaust_impulse_point();
+            shapes[3].color = BLUE;
         }
     }
 
@@ -981,9 +1180,15 @@ struct room_s: part_s
         return shapes;
     }
 
-    Vector3 calc_impulse_point() const
+    Vector3 calc_intake_impulse_point() const
     {
-        const auto [x_m, y_m, z_m] = impulse_position;
+        const auto [x_m, y_m, z_m] = intake_impulse_position;
+        return origin + Vector3(x_m, y_m, z_m);
+    }
+
+    Vector3 calc_exhaust_impulse_point() const
+    {
+        const auto [x_m, y_m, z_m] = exhaust_impulse_position;
         return origin + Vector3(x_m, y_m, z_m);
     }
 };
@@ -1019,9 +1224,10 @@ struct parts_s
         this->engine = engine;
         const size_t w = engine->get_width();
         const size_t h = engine->get_height();
-        const size_t pipe_count = engine->get_pipe_count();
-        const size_t audio_y = engine->get_audio_y();
-        const float pipe_z = h;
+        const size_t audio_intake_y = engine->get_audio_intake_y();
+        const size_t audio_exhaust_y = engine->get_audio_exhaust_y();
+        const float intake_pipe_z = -1.0f;
+        const float exhaust_pipe_z = h;
         const float room_z = h + 2;
 
         auto room_part = std::make_unique<room_s>(
@@ -1029,37 +1235,65 @@ struct parts_s
             room_z,
             engine->get_room_dimensions_m(),
             engine->get_mic_position(),
-            engine->get_impulse_position()
+            engine->get_intake_impulse_position(),
+            engine->get_exhaust_impulse_position()
         );
-        const Vector3 impulse_point = room_part->calc_impulse_point();
-        self.push_back(std::move(room_part));
-        std::vector<const pipe_s*> pipes = {};
-        for(size_t y = 0; y < pipe_count; y++)
+        std::vector<const pipe_s*> intake_pipes = {};
+        for(size_t y = 0; y < engine->get_intake_pipe_count(); y++)
         {
             auto pipe_part = std::make_unique<pipe_s>(
                 0.0f,
                 y,
-                pipe_z,
-                engine->get_pipe_length_m(y),
-                engine->get_pipe_mic1_position_m(y),
-                engine->get_pipe_mic2_position_m(y),
-                engine->get_pipe_cells(),
+                intake_pipe_z,
+                engine->get_intake_pipe_length_m(y),
+                engine->get_intake_pipe_mic_position_m(y),
+                engine->get_intake_pipe_cells(),
                 [this](auto signal)-> const std::vector<float>& {
-                    return this->engine->get_pipe_pressure_signal(signal);
+                    return this->engine->get_intake_pipe_pressure_signal(signal);
                 },
-                engine->get_pipe_min_static_pressure_pa(y),
-                engine->get_pipe_max_static_pressure_pa(y),
-                impulse_point
+                engine->get_intake_pipe_min_static_pressure_pa(y),
+                engine->get_intake_pipe_max_static_pressure_pa(y),
+                room_part->calc_intake_impulse_point()
              );
-            pipes.push_back(pipe_part.get());
+            intake_pipes.push_back(pipe_part.get());
             self.push_back(std::move(pipe_part));
         }
+        std::vector<const pipe_s*> exhaust_pipes = {};
+        for(size_t y = 0; y < engine->get_exhaust_pipe_count(); y++)
+        {
+            auto pipe_part = std::make_unique<pipe_s>(
+                0.0f,
+                y,
+                exhaust_pipe_z,
+                engine->get_exhaust_pipe_length_m(y),
+                engine->get_exhaust_pipe_mic_position_m(y),
+                engine->get_exhaust_pipe_cells(),
+                [this](auto signal)-> const std::vector<float>& {
+                    return this->engine->get_exhaust_pipe_pressure_signal(signal);
+                },
+                engine->get_exhaust_pipe_min_static_pressure_pa(y),
+                engine->get_exhaust_pipe_max_static_pressure_pa(y),
+                room_part->calc_exhaust_impulse_point()
+             );
+            exhaust_pipes.push_back(pipe_part.get());
+            self.push_back(std::move(pipe_part));
+        }
+        self.push_back(std::move(room_part));
         for(size_t x = 0; x < w; x++)
         for(size_t y = 0; y < h; y++)
         {
             const float xx = x;
             const float zz = y;
-            const size_t connect_pipe = engine->get_piston_connect_pipe(x);
+            const size_t connect_pipe = y == audio_intake_y ? engine->get_intake_connect_pipe(x) : engine->get_exhaust_connect_pipe(x);
+            std::optional<Vector3> connect_point = std::nullopt;
+            if(y == audio_intake_y)
+            {
+                connect_point = intake_pipes[connect_pipe]->calc_connect_point(engine->get_intake_connect_m(x));
+            }
+            if(y == audio_exhaust_y)
+            {
+                connect_point = exhaust_pipes[connect_pipe]->calc_connect_point(engine->get_exhaust_connect_m(x));
+            }
             if(y == engine->get_source_y() or y == engine->get_sink_y())
             {
             }
@@ -1071,8 +1305,11 @@ struct parts_s
                     zz,
                     engine->get_piston_head_radius_m(x),
                     engine->get_piston_head_height_m(x),
+                    engine->get_piston_connecting_rod_mass_kg(x),
                     engine->get_piston_connecting_rod_length_m(x),
                     engine->get_piston_crank_diameter_m(x),
+                    engine->get_crankshaft_mass_kg() / w,
+                    engine->get_piston_bank_angle_r(x),
                     [this, x]()-> auto {
                         return this->engine->get_piston_pin_y_m(x);
                     },
@@ -1103,8 +1340,9 @@ struct parts_s
                 [this, x, y]()-> auto {
                     return this->engine->get_port_open_ratio(x, y);
                 },
-                y == audio_y ? std::optional(pipes[connect_pipe]->calc_connect_point(engine->get_piston_connect_m(x))) : std::nullopt,
-                g_plot_signal_colors[connect_pipe]));
+                connect_point,
+                g_plot_signal_colors[connect_pipe],
+                y == audio_intake_y ? engine->get_intake_header_length_m(x) : engine->get_exhaust_header_length_m(x)));
         }
         const float flywheel_x = w;
         const float flywheel_z = engine->get_piston_y();
@@ -1270,6 +1508,10 @@ struct window_s
             part->draw_link();
         }
         EndMode3D();
+        for(const auto& part: parts)
+        {
+            part->draw_label(look.camera);
+        }
     }
 
     void draw_name()
@@ -1351,6 +1593,14 @@ struct window_s
         {
             engine->disengage_load_brake();
         }
+        if(IsKeyPressed(KEY_R))
+        {
+            engine->set_slowmo_on();
+        }
+        if(IsKeyReleased(KEY_R))
+        {
+            engine->set_slowmo_off();
+        }
         if(IsKeyDown(KEY_Q)) look.distance += 0.05f;
         if(IsKeyDown(KEY_E)) look.distance -= 0.05f;
         if(IsKeyDown(KEY_H)) look.yaw_r -= 0.1f;
@@ -1392,7 +1642,7 @@ struct window_s
 
     void handle_select(widgets_s& widgets, parts_s& parts, const engines_u engines)
     {
-        const bool held = IsKeyDown(KEY_PERIOD) or IsKeyDown(KEY_COMMA) or IsKeyDown(KEY_SPACE);
+        const bool held = IsKeyDown(KEY_PERIOD) or IsKeyDown(KEY_COMMA) or IsKeyDown(KEY_SPACE) or IsKeyDown(KEY_R);
         const int step = IsKeyPressed(KEY_RIGHT) - IsKeyPressed(KEY_LEFT);
         if(step != 0 and not held)
         {
@@ -1442,6 +1692,7 @@ int main(int argc, char**)
     {
         const std::unique_ptr<ensim_n::engine_s> engines[] = {
             ensim_n::new_engine(ensim_n::type_e::i4_2000cc),
+            ensim_n::new_engine(ensim_n::type_e::v6_3700cc),
         };
         gui_n::window_s window;
         gui_n::widgets_s widgets;

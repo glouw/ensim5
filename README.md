@@ -24,6 +24,8 @@ Ensure raylib is installed (`pacman -S raylib`) and a C++20 compliant compiler l
 
 `1,2,3,4`: Throttle
 
+`R`: Hold for slow motion
+
 `0`: Disables ignition
 
 `Q,E`: Camera zoom
